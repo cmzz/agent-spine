@@ -567,6 +567,13 @@ def run_implement(
         p, seq, "implement", extra={"generator_backend": selected}
     )
 
+    # round-4 review 修复 F1：_do_phase_enter 刚把上一次超时留下的僵尸 in-progress
+    # attempt 滚存进 prior_attempts_duration_ms——若这一滚存把累计推过预算线，必须
+    # 在这里补一次门禁，不得让重派在无门禁保护下继续 spawn/渲染。
+    gate = _pipeline._reconcile_and_check_budget_gate(p, seq, "implement")
+    if gate is not None:
+        return gate
+
     if dispatch_mode == "in-session":
         return _do_implement_in_session(p, seq, change_id, selected)
 
@@ -783,6 +790,12 @@ def run_fix(
     _pipeline._do_phase_enter(
         p, seq, phase, extra={"generator_backend": selected}
     )
+
+    # round-4 review 修复 F1：同 run_implement，_do_phase_enter 之后、任何
+    # spawn/渲染动作之前补一次门禁——不得让重派在僵尸 attempt 滚存跨线后继续。
+    gate = _pipeline._reconcile_and_check_budget_gate(p, seq, phase)
+    if gate is not None:
+        return gate
 
     # in-session 分支不被下方 subprocess try/except 覆盖，但 fix 输入校验（stale/missing）
     # 在渲染阶段就会触发——两种分发模式都必须走同一条收尾路径，不留悬挂 phase。

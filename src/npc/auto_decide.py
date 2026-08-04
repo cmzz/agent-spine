@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import argparse
 
-from . import _io, paths as _paths, state as _state, telemetry as _telemetry
+from . import _io, events as _events, paths as _paths, pipeline as _pipeline, state as _state, telemetry as _telemetry
 
 
 VALID_TRIGGERS = {
@@ -255,6 +255,52 @@ def _decide(entry: dict, trigger: str, progress: list[dict] | None = None) -> di
     return out
 
 
+def _close_exhausted_active_attempt(p: _paths.Paths, seq: int, phase: str) -> None:
+    """``agent-timeout-exhausted`` 决策落地（``--apply``）前，把仍是 in-progress 的
+    活跃 attempt 通过通用 phase-exit 生命周期原子关闭（round-4 review 修复 F2）。
+
+    背景（design D-2 边界内）：终末超时——预算耗尽、不再重派——之后不会再有下一次
+    ``_do_phase_enter``。``agent.record_timeout`` 按 D-2 裁决只做单次 agent 调用级别的
+    重试计数，MUST NOT 关闭 phase 记录本身；于是这个已经真实结束（无论是刚被
+    ``_do_phase_enter`` 打开还未及 spawn，还是已 spawn 并真实消耗过墙钟时间）的
+    attempt 会永久停留 in-progress——既漏算它的 ``duration_ms``，也绕过
+    ``_do_phase_exit`` 内置的结算观测（design D11/D13）。
+
+    这里不新增任何 timeout 专属分支、不触碰 ``agent.py``：只在 exhausted 决策真正
+    落地的这一刻，调用与 timeout 机制无关的通用 ``_do_phase_exit``（编排/pipeline
+    层既有的唯一终末关闭入口），原子结清该 attempt 并让它照常经过既有的结算观测
+    路径。若该 phase 当前并非 in-progress（例如 auto-decide 被重复调用、或调用方
+    未传 ``--phase``），本函数是 no-op——不重建、不覆盖任何已终结记录。
+    """
+    if not phase:
+        return
+    try:
+        _events._validate_phase(phase)
+    except ValueError:
+        return
+    try:
+        state = _state.read_state(p.state_json)
+    except FileNotFoundError:
+        return
+    progress = state.get("progress") or []
+    if not (1 <= seq <= len(progress)):
+        return
+    entry = progress[seq - 1]
+    phases = entry.get("phases")
+    if not isinstance(phases, dict):
+        return
+    cur = phases.get(phase)
+    if not isinstance(cur, dict) or cur.get("status") != "in-progress":
+        return  # 无活跃 attempt 需要关闭：要么从未开始，要么已被其他调用点正式关闭
+    _pipeline._do_phase_exit(
+        p,
+        seq,
+        phase,
+        status="failed",
+        extra={"reason": "timeout-exhausted"},
+    )
+
+
 def cli(args: argparse.Namespace) -> None:
     """``npc auto-decide --seq N --trigger <kind> [--apply]``。"""
     try:
@@ -295,6 +341,12 @@ def cli(args: argparse.Namespace) -> None:
     decision["categories_seen"] = entry.get("categories_seen") or []
 
     if args.apply:
+        # 终末超时关闭（round-4 review 修复 F2）：agent-timeout-exhausted 决策落地
+        # 之前，先把仍活跃的 in-progress attempt 经通用 phase-exit 生命周期关闭，
+        # 让它的 duration_ms 与结算观测不再被永久遗漏（见 _close_exhausted_active_attempt）。
+        if trigger == "agent-timeout-exhausted":
+            _close_exhausted_active_attempt(p, seq, getattr(args, "phase", None))
+
         set_status = decision.get("set_status")
         inc_key = decision.get("increment_retry_key")
         reason = decision.get("reason")

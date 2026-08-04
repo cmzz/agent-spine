@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
 import os
 import re
 import shutil
@@ -554,6 +555,107 @@ def _run_budget_settlement_observation_safely(
             )
         except Exception:
             pass  # 留痕本身失败：吞掉，不得让这一层失败反过来影响 phase-exit
+
+
+# ============================================================
+# spawn/渲染前的最终墙钟预算门禁（change change-wall-clock-budget，round-4 review 修复 F1）
+# ============================================================
+
+
+def _reconcile_and_check_budget_gate(p: _paths.Paths, seq: int, phase: str) -> dict | None:
+    """`_do_phase_enter` 之后、任何 spawn/渲染动作之前的最终墙钟预算门禁。
+
+    根因（round-4 review F1）：超时重派路径上，编排层回到 3a/3b 起手先调
+    `npc phase budget-check`——此时上一次超时留下的僵尸 in-progress attempt 尚未
+    结清，对累计口径贡献恰好是 0（`_scoped_valid_phases` 只计已终结 phase）。只有
+    随后 `npc implement/fix run` 内部的 `_do_phase_enter` 才把这段僵尸 in-progress
+    已耗用的时长滚存进新 attempt 的 `prior_attempts_duration_ms`（design D10）。若
+    这次滚存把累计推过预算线，此前那次门禁读数已经过期——旧代码在此处不再复查，
+    直接继续 spawn/渲染新的 attempt，允许已经跨线的 change 无限重派下去。
+
+    调用方 MUST 紧跟在 `_do_phase_enter` 之后、任何 spawn/渲染动作之前调用本函数：
+    - 未超限 → 返回 ``None``，调用方按原计划继续 spawn/渲染。
+    - 超限（或门禁查询自身失败——fail-closed，查询失败不得被当作"未超限"放行，
+      与 ``events.budget_check`` 的既有原则一致）→ 立即用通用 `_do_phase_exit` 把
+      刚被 `_do_phase_enter` 打开的这条 in-progress 记录结清为 failed（不留悬挂
+      phase，一并触发既有结算观测），返回标准 ``{"ok": False, ...}`` 错误 dict，
+      调用方必须原样返回给上游、不得继续 spawn/渲染。
+
+    口径细节（区别于 `events.budget_check`）：`_scoped_valid_phases` 只累计
+    ``status ∈ {done, failed}`` 的已终结 phase——本函数调用时刚被 `_do_phase_enter`
+    打开的 ``phase`` 本身恒是 ``in-progress``，天然被 `_scoped_valid_phases` 排除在
+    外，即便它的 `prior_attempts_duration_ms` 字段已经装着上一条僵尸 in-progress
+    attempt 刚结清滚存的真实时长（design D10）——这正是 F1 复现的关键：若只是
+    照搬 `events.budget_check` 的口径，这段刚滚存的时长会因为"载体本身仍在途"
+    而被隐形地排除在这次门禁判定之外，永远读不到。因此本函数额外把 `phase` 自身
+    的 `prior_attempts_duration_ms` 显式加回累计（其余 phase 仍走 `_scoped_valid_phases`
+    的既有终结态口径），才能让"刚被滚存但载体尚未终结"的时长在这唯一的补充门禁点
+    上真正生效。
+    """
+    query_failed = False
+    cumulative_ms: int | None = None
+    budget_ms: int | None = None
+    try:
+        state = _state.read_state(p.state_json)
+        entry = _get_entry(state, seq)
+        phases = _events._require_phases_dict(entry)
+        scoped = _events._scoped_valid_phases(phases)
+        cfg = load_config(p.repo_root)
+        budget_ms = int(cfg.coder.wall_clock_budget_hours * 3600 * 1000)
+        cumulative_ms = _state.total_duration_ms(scoped) or 0
+
+        cur = phases.get(phase)
+        if isinstance(cur, dict):
+            prior_ms = cur.get("prior_attempts_duration_ms")
+            if prior_ms is not None:
+                if (
+                    isinstance(prior_ms, bool)
+                    or not isinstance(prior_ms, (int, float))
+                    or not math.isfinite(prior_ms)
+                    or prior_ms < 0
+                ):
+                    raise _events.BudgetCheckDataError(
+                        f"phase {phase!r} 的 prior_attempts_duration_ms 非法：{prior_ms!r}"
+                    )
+                cumulative_ms += int(prior_ms)
+
+        exceeded = cumulative_ms >= budget_ms
+    except Exception:  # noqa: BLE001 - fail-closed，同 events.budget_check 既有原则
+        query_failed = True
+        exceeded = True
+
+    if not exceeded:
+        return None
+
+    # 无论超限还是查询本身失败，都不得让 _do_phase_enter 刚打开的 in-progress
+    # attempt 悬挂——统一走 _do_phase_exit 收尾。change_id 用一次尽力而为的独立
+    # 读取，读取失败也不得阻止 phase 被关闭（结清动作优先于 change_id 是否可读）。
+    try:
+        change_id = _get_entry(_state.read_state(p.state_json), seq).get("change_id")
+    except Exception:
+        change_id = None
+
+    reason = (
+        "budget-check-query-failed-post-enter" if query_failed else "budget-exceeded-post-enter"
+    )
+    _do_phase_exit(
+        p,
+        seq,
+        phase,
+        status="failed",
+        extra={"reason": reason},
+        progress_updates={"status": "needs-user-decision", "reason": reason},
+    )
+    return {
+        "ok": False,
+        "seq": seq,
+        "change_id": change_id,
+        "phase": phase,
+        "error": "budget_check_failed" if query_failed else "budget_exceeded",
+        "reason": reason,
+        "cumulative_ms": cumulative_ms,
+        "budget_ms": budget_ms,
+    }
 
 
 def _do_review_phase_exit_and_trend(

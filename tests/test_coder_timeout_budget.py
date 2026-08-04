@@ -16,6 +16,7 @@ import pytest
 
 from npc import agent as _agent
 from npc import auto_decide as _auto_decide
+from npc import coder as _coder
 from npc import config as _config
 from npc import events as _events
 from npc import pipeline as _pipeline
@@ -615,20 +616,28 @@ class TestDoPhaseEnterClosesStaleInProgressAttemptOnRespawn:
         bc_payload = _read_emit(capsys)
         assert bc_payload["cumulative_ms"] == 150
 
-    def test_timeout_exhausted_without_retry_leaves_in_progress_and_budget_check_still_safe(
+    def test_timeout_exhausted_without_retry_closes_via_auto_decide_and_counts_duration(
         self, env_setup, capsys, make_args, monkeypatch
     ):
-        """耗尽收敛路径（不再重派，change 被 skip）：record-timeout 不会主动关闭
-        该 attempt——它会永久停留 in-progress（这是设计内可接受的现状，见 design
-        D-2/Open Risk：预算门禁与单次 agent 超时机制刻意保持独立，超时耗尽后
-        change 本身已被跳过，不再有后续 phase 需要预算门禁）。这里验证的真实
-        不变量是：budget-check 面对这样一条"合法在途、从未结束"的记录时依旧
-        MUST NOT 报错（fail-closed 只拒绝损坏数据，不拒绝正常在途记录），且
-        MUST NOT 把它计入累计（未结束 phase 不贡献时长）。"""
+        """耗尽收敛路径（不再重派，change 被 skip）：record-timeout 全程不主动
+        关闭该 attempt——它在 record-timeout 之后仍暂时停留 in-progress，这一半
+        的不变量（design D-2：预算门禁与单次 agent 超时机制刻意保持独立）依旧
+        成立，下方仍验证。
+
+        但"终末超时之后不再有下一次 `_do_phase_enter`，这段真实已耗用的时长与
+        结算观测会被永久遗漏"是 round-4 review F2 指出的真实缺口，不是设计内可
+        接受的现状——之前把这条测试改成断言"phase 永久 in-progress 且
+        budget-check 的 cumulative_ms 恒为 0"，等于把 bug 断言成了规格，属于
+        round-4 review F4 指出的测试弱化，本轮改回断言正确行为。
+
+        正确的生产控制流（F2 修复）：exhausted 决策落地（`npc auto-decide
+        --trigger agent-timeout-exhausted --phase <phase> --apply`）之前，
+        由与 timeout 机制解耦的通用 `_do_phase_exit` 原子关闭这条活跃 attempt——
+        时长必须被计入，budget-check 必须能看到它。"""
         _bootstrap(env_setup, capsys, make_args, "cid-timeout-exhaust")
 
         t0 = 1_700_000_000_000
-        times = iter([t0])
+        times = iter([t0, t0 + 777])
         monkeypatch.setattr(_io, "now_ms", lambda: next(times))
 
         _pipeline._do_phase_enter(env_setup, 1, "fix-r1")
@@ -643,17 +652,41 @@ class TestDoPhaseEnterClosesStaleInProgressAttemptOnRespawn:
         s = json.loads(env_setup.state_json.read_text())
         ph = s["progress"][0]["phases"]["fix-r1"]
         assert ph["status"] == "in-progress", (
-            "耗尽收敛路径下 record-timeout 不得关闭该 attempt——它按设计保持 "
-            "in-progress，change 本身已被 agent-timeout-exhausted 决策点跳过"
+            "record-timeout 之后 phase 必须仍停留 in-progress——关闭职责不属于 "
+            "record-timeout 本身（design D-2），而是紧随其后的 exhausted 决策落地"
         )
         assert ph.get("timeout_retries") == 5
 
-        # 结算查询不得因为这条仍在途的记录而报 BudgetCheckDataError（fail-closed
-        # 只拒绝损坏数据，不拒绝正常在途记录），也不得把它计入累计。
+        # 生产控制流的下一步：exhausted 决策真正落地（--apply），必须原子关闭
+        # 这条仍活跃的 attempt（round-4 review 修复 F2）。
+        _auto_decide.cli(
+            _mk(
+                env_setup, make_args, seq=1,
+                trigger="agent-timeout-exhausted", phase="fix-r1", apply=True,
+            )
+        )
+        decision = _read_emit(capsys)
+        assert decision["action"] == "skip"
+
+        s = json.loads(env_setup.state_json.read_text())
+        ph = s["progress"][0]["phases"]["fix-r1"]
+        assert ph["status"] == "failed", (
+            "exhausted 决策落地后，此前的活跃 attempt 必须被结清为 failed，"
+            "不得永久停留 in-progress"
+        )
+        assert ph["duration_ms"] == 777, "终末超时的真实耗时必须被计入，不得丢失"
+        assert ph.get("reason") == "timeout-exhausted"
+        # timeout 元数据必须原样保留（不因终末关闭而清空，与既有搬运契约一致）。
+        assert ph.get("timeout_retries") == 5
+
+        # 结算查询（budget-check）现在必须能看到这段已被结清的真实时长——
+        # 不再是永久归零的 0（这正是本测试要推翻的旧断言）。
         _events.budget_check(_mk(env_setup, make_args, seq=1, phase="review-r1"))
         bc_payload = _read_emit(capsys)
         assert bc_payload["ok"] is True
-        assert bc_payload["cumulative_ms"] == 0
+        assert bc_payload["cumulative_ms"] == 777
+
+        assert s["progress"][0]["status"] == "skipped-auto"
 
 
 class TestTimeoutRetryMetadataSurvivesReenter:
@@ -757,6 +790,106 @@ class TestTimeoutRetryMetadataSurvivesReenter:
         budget = _read_emit(capsys)
         assert budget["retries"] == 5
         assert budget["exhausted"] is True
+
+
+class TestPostEnterBudgetGateBlocksRespawnAfterSettlement:
+    """round-4 review 修复 F1：真实生产顺序回归——超时后编排层"回到 3a/3b 重派"，
+    先查一次（此刻仍陈旧的）`npc phase budget-check`，随后调用 `npc implement/fix
+    run`（`coder.run_implement`/`coder.run_fix`）。这两个函数内部先 `_do_phase_enter`
+    把僵尸 in-progress attempt 的已耗时长滚存进新 attempt 的
+    `prior_attempts_duration_ms`，若这次滚存把累计推过预算线，`_do_phase_enter`
+    之后、任何 spawn/渲染动作之前必须有一次门禁把它拦下——不得让重派在无门禁
+    保护下继续启动新 Agent。这里驱动真实的 `coder.run_fix`（不 mock 内部编排），
+    断言：(a) 重派前的门禁快照确实仍是陈旧的 0（复现 F1 的前提条件）；
+    (b) `coder.run_fix` 返回 `ok=False`、不含可 spawn 的 `deferred` 指令；
+    (c) 被拦下的新 attempt 被原子结清，不留悬挂 phase。
+    """
+
+    def test_fix_respawn_blocked_after_settlement_pushes_cumulative_over_budget(
+        self, env_setup, capsys, make_args, monkeypatch
+    ):
+        _bootstrap(env_setup, capsys, make_args, "cid-f1-post-enter-gate")
+
+        t0 = 1_700_000_000_000
+        huge_gap = 30 * 3600 * 1000  # 30 小时，远超默认 8 小时预算（config 默认值）
+        # 序列：enter#1(t0，僵尸 attempt) → [record-timeout 只计数，不消耗 now_ms] →
+        #       编排层"回到 3a/3b 重派"起手先查一次（陈旧）budget-check（不消耗 now_ms）→
+        #       真实重派 coder.run_fix 内部 _do_phase_enter#2（t0+huge_gap，结清 attempt#1）
+        times = iter([t0, t0 + huge_gap, t0 + huge_gap])
+        monkeypatch.setattr(_io, "now_ms", lambda: next(times))
+
+        _pipeline._do_phase_enter(env_setup, 1, "fix-r1")
+        capsys.readouterr()
+
+        _agent.record_timeout(
+            _mk(env_setup, make_args, seq=1, phase="fix-r1", base=None, mult=None, max_sec=None)
+        )
+        capsys.readouterr()
+
+        # 编排层重派前的门禁快照：此刻旧 attempt 仍是僵尸 in-progress，尚未结清，
+        # 对累计口径贡献恰好是 0——这正是 F1 复现的前提条件（陈旧读数）。
+        _events.budget_check(_mk(env_setup, make_args, seq=1, phase="fix-r1"))
+        stale_bc = _read_emit(capsys)
+        assert stale_bc["cumulative_ms"] == 0, (
+            "重派前的门禁快照必须仍是陈旧的 0（F1 复现前提：结算尚未发生）"
+        )
+
+        # 真实重派：调用生产路径实际会走的 coder.run_fix（in-session 分发，claude
+        # 默认后端，不真正 spawn 子进程/子命令）。
+        result = _coder.run_fix(env_setup, 1, "cid-f1-post-enter-gate", 1)
+
+        assert result["ok"] is False, "累计跨线后重派必须被拦下，不得返回可 spawn 的结果"
+        assert result.get("error") == "budget_exceeded"
+        assert "deferred" not in result, "被门禁拦下的路径绝不能返回 deferred spawn 指令"
+        assert "spawn_prompt" not in result
+
+        s = json.loads(env_setup.state_json.read_text())
+        ph = s["progress"][0]["phases"]["fix-r1"]
+        assert ph["status"] == "failed", "被拦下的新 attempt 必须原子结清，不得悬挂 in-progress"
+        assert ph["duration_ms"] is not None
+        assert ph.get("reason") == "budget-exceeded-post-enter"
+        assert s["progress"][0]["status"] == "needs-user-decision"
+
+        # 累计口径此时必须真实反映跨线的时长，供后续门禁/结算正确判定。
+        _events.budget_check(_mk(env_setup, make_args, seq=1, phase="fix-r2"))
+        bc = _read_emit(capsys)
+        assert bc["cumulative_ms"] >= huge_gap
+
+    def test_implement_respawn_blocked_after_settlement_pushes_cumulative_over_budget(
+        self, env_setup, capsys, make_args, monkeypatch
+    ):
+        """implement 侧同构回归（F1 finding 明确指出的复现场景本身就是 implement
+        3a 重派，覆盖 fix 与 implement 两条真实路径）。"""
+        _bootstrap(env_setup, capsys, make_args, "cid-f1-implement-gate")
+
+        t0 = 1_700_000_000_000
+        huge_gap = 30 * 3600 * 1000
+        times = iter([t0, t0 + huge_gap, t0 + huge_gap])
+        monkeypatch.setattr(_io, "now_ms", lambda: next(times))
+
+        _pipeline._do_phase_enter(env_setup, 1, "implement")
+        capsys.readouterr()
+
+        _agent.record_timeout(
+            _mk(env_setup, make_args, seq=1, phase="implement", base=None, mult=None, max_sec=None)
+        )
+        capsys.readouterr()
+
+        _events.budget_check(_mk(env_setup, make_args, seq=1, phase="implement"))
+        stale_bc = _read_emit(capsys)
+        assert stale_bc["cumulative_ms"] == 0
+
+        result = _coder.run_implement(env_setup, 1, "cid-f1-implement-gate")
+
+        assert result["ok"] is False
+        assert result.get("error") == "budget_exceeded"
+        assert "deferred" not in result
+
+        s = json.loads(env_setup.state_json.read_text())
+        ph = s["progress"][0]["phases"]["implement"]
+        assert ph["status"] == "failed"
+        assert ph["duration_ms"] is not None
+        assert ph.get("reason") == "budget-exceeded-post-enter"
 
 
 class TestFixInnerLoopConsecutiveTimeoutDurationAccounting:
@@ -965,6 +1098,145 @@ class TestSettlementObservationDecoupledFromRecordTimeout:
         )
         assert calls[0]["checkpoint"] == "phase-exit-settlement"
 
+    def test_implement_terminal_exhausted_path_settles_via_auto_decide_close(
+        self, env_setup, capsys, make_args, monkeypatch
+    ):
+        """round-4 review 修复 F2（implement 侧真实 exhausted 控制流）：5 次超时
+        耗尽、不再重派之后，implement phase 再也不会有下一次 `_do_phase_enter`。
+        之前该 attempt 的时长与结算观测被永久遗漏；修复后 `npc auto-decide
+        --trigger agent-timeout-exhausted --phase implement --apply`（生产控制
+        流中紧跟在 exhausted 判定之后的那一步）必须原子关闭它，并让它照常经过
+        既有的结算观测路径——恰好触发一次，不遗漏也不重复。"""
+        _bootstrap(env_setup, capsys, make_args, "cid-implement-exhausted-settle")
+        calls = []
+        monkeypatch.setattr(
+            _pipeline._telemetry, "emit_budget_exceeded", lambda **kw: calls.append(kw)
+        )
+        monkeypatch.setattr(
+            _pipeline,
+            "load_config",
+            lambda repo_root, **kw: _config.Config(
+                coder=_config.CoderConfig(wall_clock_budget_hours=1 / 3_600_000)
+            ),
+        )
+        t0 = 1_700_000_000_000
+        times = iter([t0, t0 + 321])
+        monkeypatch.setattr(_io, "now_ms", lambda: next(times))
+
+        _pipeline._do_phase_enter(env_setup, 1, "implement")
+        capsys.readouterr()
+        for _ in range(5):
+            _agent.record_timeout(
+                _mk(env_setup, make_args, seq=1, phase="implement", base=None, mult=None, max_sec=None)
+            )
+            capsys.readouterr()
+        assert calls == [], "record_timeout 全程不得触发任何结算观测（design D-2）"
+
+        s = json.loads(env_setup.state_json.read_text())
+        assert s["progress"][0]["phases"]["implement"]["status"] == "in-progress"
+
+        _auto_decide.cli(
+            _mk(
+                env_setup, make_args, seq=1,
+                trigger="agent-timeout-exhausted", phase="implement", apply=True,
+            )
+        )
+        decision = _read_emit(capsys)
+        assert decision["action"] == "skip"
+
+        s = json.loads(env_setup.state_json.read_text())
+        ph = s["progress"][0]["phases"]["implement"]
+        assert ph["status"] == "failed"
+        assert ph["duration_ms"] == 321
+        assert ph.get("reason") == "timeout-exhausted"
+
+        assert len(calls) == 1, "终末超时结清必须恰好触发一次结算观测，不遗漏"
+        assert calls[0]["checkpoint"] == "phase-exit-settlement"
+        assert s["progress"][0]["status"] == "skipped-auto"
+
+    def test_fix_terminal_exhausted_path_settles_via_auto_decide_close(
+        self, env_setup, capsys, make_args, monkeypatch
+    ):
+        """同上一条测试，覆盖 fix-rN 侧真实 exhausted 控制流（round-4 review F2
+        要求 implement 与 fix 两条真实控制流分别有回归）。"""
+        _bootstrap(env_setup, capsys, make_args, "cid-fix-exhausted-settle")
+        calls = []
+        monkeypatch.setattr(
+            _pipeline._telemetry, "emit_budget_exceeded", lambda **kw: calls.append(kw)
+        )
+        monkeypatch.setattr(
+            _pipeline,
+            "load_config",
+            lambda repo_root, **kw: _config.Config(
+                coder=_config.CoderConfig(wall_clock_budget_hours=1 / 3_600_000)
+            ),
+        )
+        t0 = 1_700_000_000_000
+        times = iter([t0, t0 + 654])
+        monkeypatch.setattr(_io, "now_ms", lambda: next(times))
+
+        _pipeline._do_phase_enter(env_setup, 1, "fix-r3")
+        capsys.readouterr()
+        for _ in range(5):
+            _agent.record_timeout(
+                _mk(env_setup, make_args, seq=1, phase="fix-r3", base=None, mult=None, max_sec=None)
+            )
+            capsys.readouterr()
+        assert calls == []
+
+        _auto_decide.cli(
+            _mk(
+                env_setup, make_args, seq=1,
+                trigger="agent-timeout-exhausted", phase="fix-r3", apply=True,
+            )
+        )
+        decision = _read_emit(capsys)
+        assert decision["action"] == "skip"
+
+        s = json.loads(env_setup.state_json.read_text())
+        ph = s["progress"][0]["phases"]["fix-r3"]
+        assert ph["status"] == "failed"
+        assert ph["duration_ms"] == 654
+        assert ph.get("reason") == "timeout-exhausted"
+
+        assert len(calls) == 1
+        assert calls[0]["checkpoint"] == "phase-exit-settlement"
+        assert s["progress"][0]["status"] == "skipped-auto"
+
+    def test_auto_decide_close_is_noop_when_phase_not_in_progress(
+        self, env_setup, capsys, make_args, monkeypatch
+    ):
+        """守卫测试：`_close_exhausted_active_attempt` 必须是幂等/no-op 当目标
+        phase 不是 in-progress（已被其他调用点正式关闭，或调用方未传 --phase，
+        或该 phase 从未开始）——绝不重建/覆盖任何已终结记录，也绝不因为
+        --phase 缺省而报错中断 auto-decide 的既有决策流程。"""
+        _bootstrap(env_setup, capsys, make_args, "cid-noop-guard")
+
+        # 1) 未传 --phase：整体行为退化为 round-4 之前的既有语义，正常出 skip 决策。
+        _auto_decide.cli(
+            _mk(env_setup, make_args, seq=1, trigger="agent-timeout-exhausted", apply=True)
+        )
+        decision = _read_emit(capsys)
+        assert decision["action"] == "skip"
+        s = json.loads(env_setup.state_json.read_text())
+        assert s["progress"][0]["status"] == "skipped-auto"
+
+        # 2) phase 已经被正式关闭（done）：再次调用 --phase 指向它时必须是 no-op，
+        #    不得覆盖已终结的 duration_ms/status。
+        _pipeline._do_phase_enter(env_setup, 1, "fix-r1")
+        _pipeline._do_phase_exit(env_setup, 1, "fix-r1", status="done")
+        before = json.loads(env_setup.state_json.read_text())["progress"][0]["phases"]["fix-r1"]
+
+        _auto_decide.cli(
+            _mk(
+                env_setup, make_args, seq=1,
+                trigger="agent-timeout-exhausted", phase="fix-r1", apply=True,
+            )
+        )
+        capsys.readouterr()
+        after = json.loads(env_setup.state_json.read_text())["progress"][0]["phases"]["fix-r1"]
+        assert after == before, "phase 已终结时 auto-decide 的关闭动作必须是 no-op"
+
     def test_record_timeout_never_raises_even_when_config_broken(
         self, env_setup, capsys, make_args, monkeypatch
     ):
@@ -1120,4 +1392,59 @@ class TestSpineRunErrorHandlingGuard:
             f"Validation guard (pos {guard_pos}) must appear before "
             f"TIMEOUT_SEC extraction (pos {timeout_pos}) — "
             "timeout_sec must be validated before being used"
+        )
+
+
+class TestBudgetGateInlineBranchesRespectAbortAction:
+    """round-4 review 修复 F3：budget-check-failed/budget-exhausted 的 6 处内联
+    门禁插入点中，implement (3a)、review-r0 (3b 段首)、archive (3c 段首)、
+    force-archive 共 4 处此前读取 `auto-decide` 返回的 ACTION 后无条件"跳过该
+    change 剩余 phase，进入下一个 change"，未检查 ACTION 是否为 `abort`——
+    budget-check-failed 未被排除在系统性阻塞检测之外，`auto_decide._decide` 可以
+    对它返回 `action=abort` 并置顶层 `aborted=true`，但旧文本会继续处理下一个
+    change，与 spec 176-177"整个运行的剩余部分 MUST 中止"相悖。
+
+    fix-loop 循环体顶部与循环体内 review 前这两处此前已通过 `FIX_EXHAUSTED` +
+    post-loop ACTION 分发正确处理（见 TestFixExhaustedControlFlow），本轮不改动。
+    """
+
+    @pytest.fixture(autouse=True)
+    def spine_run_text(self) -> str:
+        spine_run = (
+            Path(__file__).parent.parent
+            / "plugins"
+            / "agent-spine"
+            / "commands"
+            / "spine-run.md"
+        )
+        return spine_run.read_text(encoding="utf-8")
+
+    def test_four_inline_gates_check_action_abort_before_continue(self, spine_run_text):
+        """4 处内联门禁插入点（implement / review-r0 / archive / force-archive）
+        各自的 budget-check-failed 与 budget-exhausted 两条分支，都必须在
+        continue 到下一个 change 之前先检查 `$ACTION" = "abort"`。"""
+        occurrences = spine_run_text.count('"$ACTION" = "abort"')
+        assert occurrences == 8, (
+            f"expected exactly 8 inline ACTION=abort checks "
+            f"(4 gates × {{budget-check-failed, budget-exhausted}} sub-branches), "
+            f"got {occurrences} — an inline gate may be missing abort dispatch"
+        )
+
+    def test_abort_branch_routes_to_step4_not_continue(self, spine_run_text):
+        """abort 分支的动作描述必须指向 Step 4 finalize，而不是"进入下一个 change"。"""
+        assert spine_run_text.count("跳至 Step 4 finalize") >= 8, (
+            "inline abort branches must explicitly route to Step 4 finalize, "
+            "not silently fall through to 'next change'"
+        )
+
+    def test_force_archive_gate_also_checks_action_abort(self, spine_run_text):
+        """force-archive 块（原 640-647 行附近）budget-check-failed/budget-exhausted
+        分支同样必须检查 ACTION=abort，不得只留注释"跳过该 change"。"""
+        force_archive_section_start = spine_run_text.find("- **`force-archive`**")
+        abort_section_start = spine_run_text.find("- **`abort`**")
+        assert force_archive_section_start != -1 and abort_section_start != -1
+        force_archive_block = spine_run_text[force_archive_section_start:abort_section_start]
+        assert force_archive_block.count('"$ACTION" = "abort"') == 2, (
+            "force-archive block must check ACTION=abort in both its "
+            "budget-check-failed and budget-exhausted sub-branches"
         )

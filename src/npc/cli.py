@@ -789,6 +789,15 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="直接把建议的 set_status / set_reason / auto_retry_<trigger> 写回 state",
     )
+    p_ad.add_argument(
+        "--phase",
+        default=None,
+        help=(
+            "trigger=agent-timeout-exhausted 且 --apply 时使用：仍处于 in-progress 的活跃 "
+            "phase 名（implement / fix-rN），用于在决策落地前原子关闭该 attempt（round-4 "
+            "review 修复 F2）；其余 trigger 忽略此参数"
+        ),
+    )
     p_ad.set_defaults(handler=_make_handler("auto_decide", "cli"), _cmd_path="auto-decide")
 
     # ===== summary =====

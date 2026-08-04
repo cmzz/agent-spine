@@ -252,7 +252,14 @@ if [ $BC_EXIT -ne 0 ] \
   else
     npc state set-progress --seq $SEQ --status needs-user-decision --reason "budget-check-query-failed-implement"
   fi
-  { 跳过该 change 剩余 phase，进入下一个 change（不是整个 run abort，除非系统性检测触发）; continue; }
+  # ACTION 统一按 3d 分发器语义收敛（修复 round-4 review F3）：budget-check-failed
+  # 未被排除在系统性阻塞检测之外，auto-decide 可能返回 action=abort（顶层 aborted=true）；
+  # 此时 MUST NOT 只 continue 到下一个 change，必须立即跳到 Step 4（同 3d abort 分支）。
+  if [ -n "$AUTO" ] && [ "$ACTION" = "abort" ]; then
+    { 系统性阻塞：把剩余 pending change 标记 skipped-auto，直接跳至 Step 4 finalize（同 3d abort 分支，不再继续本层其余 change）; }
+  else
+    { 跳过该 change 剩余 phase，进入下一个 change（不是整个 run abort，除非系统性检测触发）; continue; }
+  fi
 elif [ "$(printf '%s' "$BC" | jq -r '.exceeded')" = "true" ]; then
   if [ -n "$AUTO" ]; then
     DEC=$(npc auto-decide --trigger budget-exhausted --seq $SEQ --apply)
@@ -260,7 +267,14 @@ elif [ "$(printf '%s' "$BC" | jq -r '.exceeded')" = "true" ]; then
   else
     npc state set-progress --seq $SEQ --status needs-user-decision --reason "budget-exhausted-implement"
   fi
-  { 跳过该 change 剩余 phase，进入下一个 change; continue; }
+  # budget-exhausted 专属契约恒返回 skip（design D5，见 auto_decide._decide 前置分支），
+  # 不会产生 abort；此处仍统一走 ACTION 检查以保持与 budget-check-failed 分支同构、
+  # 避免未来契约变化时静默漏检（修复 round-4 review F3）。
+  if [ -n "$AUTO" ] && [ "$ACTION" = "abort" ]; then
+    { 系统性阻塞：把剩余 pending change 标记 skipped-auto，直接跳至 Step 4 finalize（同 3d abort 分支）; }
+  else
+    { 跳过该 change 剩余 phase，进入下一个 change; continue; }
+  fi
 fi
 ```
 
@@ -368,7 +382,12 @@ if [ $BC_EXIT -ne 0 ] \
   else
     npc state set-progress --seq $SEQ --status needs-user-decision --reason "budget-check-query-failed-review-r0"
   fi
-  { 跳过该 change 剩余 phase，进入下一个 change（不是整个 run abort，除非系统性检测触发）; continue; }
+  # ACTION 统一按 3d 分发器语义收敛（修复 round-4 review F3，见 3a 同一注释）：
+  if [ -n "$AUTO" ] && [ "$ACTION" = "abort" ]; then
+    { 系统性阻塞：把剩余 pending change 标记 skipped-auto，直接跳至 Step 4 finalize（同 3d abort 分支）; }
+  else
+    { 跳过该 change 剩余 phase，进入下一个 change（不是整个 run abort，除非系统性检测触发）; continue; }
+  fi
 elif [ "$(printf '%s' "$BC" | jq -r '.exceeded')" = "true" ]; then
   if [ -n "$AUTO" ]; then
     DEC=$(npc auto-decide --trigger budget-exhausted --seq $SEQ --apply)
@@ -376,7 +395,11 @@ elif [ "$(printf '%s' "$BC" | jq -r '.exceeded')" = "true" ]; then
   else
     npc state set-progress --seq $SEQ --status needs-user-decision --reason "budget-exhausted-review-r0"
   fi
-  { 跳过该 change 剩余 phase，进入下一个 change; continue; }
+  if [ -n "$AUTO" ] && [ "$ACTION" = "abort" ]; then
+    { 系统性阻塞：把剩余 pending change 标记 skipped-auto，直接跳至 Step 4 finalize（同 3d abort 分支）; }
+  else
+    { 跳过该 change 剩余 phase，进入下一个 change; continue; }
+  fi
 fi
 ```
 
@@ -576,7 +599,12 @@ if [ $BC_EXIT -ne 0 ] \
   else
     npc state set-progress --seq $SEQ --status needs-user-decision --reason "budget-check-query-failed-archive"
   fi
-  { 跳过该 change 剩余 phase，进入下一个 change（不是整个 run abort，除非系统性检测触发）; continue; }
+  # ACTION 统一按 3d 分发器语义收敛（修复 round-4 review F3，见 3a 同一注释）：
+  if [ -n "$AUTO" ] && [ "$ACTION" = "abort" ]; then
+    { 系统性阻塞：把剩余 pending change 标记 skipped-auto，直接跳至 Step 4 finalize（同 3d abort 分支）; }
+  else
+    { 跳过该 change 剩余 phase，进入下一个 change（不是整个 run abort，除非系统性检测触发）; continue; }
+  fi
 elif [ "$(printf '%s' "$BC" | jq -r '.exceeded')" = "true" ]; then
   if [ -n "$AUTO" ]; then
     DEC=$(npc auto-decide --trigger budget-exhausted --seq $SEQ --apply)
@@ -584,7 +612,11 @@ elif [ "$(printf '%s' "$BC" | jq -r '.exceeded')" = "true" ]; then
   else
     npc state set-progress --seq $SEQ --status needs-user-decision --reason "budget-exhausted-archive"
   fi
-  { 跳过该 change 剩余 phase，进入下一个 change; continue; }
+  if [ -n "$AUTO" ] && [ "$ACTION" = "abort" ]; then
+    { 系统性阻塞：把剩余 pending change 标记 skipped-auto，直接跳至 Step 4 finalize（同 3d abort 分支）; }
+  else
+    { 跳过该 change 剩余 phase，进入下一个 change; continue; }
+  fi
 fi
 ```
 
@@ -644,7 +676,14 @@ ACTION=$(printf '%s' "$DEC" | jq -r '.action')   # continue-retry | skip | force
     else
       npc state set-progress --seq $SEQ --status needs-user-decision --reason "budget-check-query-failed-archive"
     fi
-    # 不再执行 ARCH2；跳过该 change 剩余 phase，进入下一个 change（不落入 archive-failed 二次决策分支）
+    # 不再执行 ARCH2（不落入 archive-failed 二次决策分支）。ACTION 统一按 3d 分发器语义
+    # 收敛（修复 round-4 review F3）：budget-check-failed 可能触发系统性阻塞返回
+    # action=abort，此时 MUST NOT 只 continue 到下一个 change，必须跳至 Step 4。
+    if [ -n "$AUTO" ] && [ "$ACTION" = "abort" ]; then
+      { 系统性阻塞：把剩余 pending change 标记 skipped-auto，直接跳至 Step 4 finalize（同下方 abort 分支）; }
+    else
+      { 跳过该 change 剩余 phase，进入下一个 change; continue; }
+    fi
   elif [ "$(printf '%s' "$BC" | jq -r '.exceeded')" = "true" ]; then
     if [ -n "$AUTO" ]; then
       DEC2=$(npc auto-decide --trigger budget-exhausted --seq $SEQ --apply)
@@ -652,7 +691,12 @@ ACTION=$(printf '%s' "$DEC" | jq -r '.action')   # continue-retry | skip | force
     else
       npc state set-progress --seq $SEQ --status needs-user-decision --reason "budget-exhausted-archive"
     fi
-    # 不再执行 ARCH2；跳过该 change 剩余 phase，进入下一个 change（不落入 archive-failed 二次决策分支）
+    # 不再执行 ARCH2（不落入 archive-failed 二次决策分支）；同上统一走 ACTION 检查。
+    if [ -n "$AUTO" ] && [ "$ACTION" = "abort" ]; then
+      { 系统性阻塞：把剩余 pending change 标记 skipped-auto，直接跳至 Step 4 finalize（同下方 abort 分支）; }
+    else
+      { 跳过该 change 剩余 phase，进入下一个 change; continue; }
+    fi
   else
     ARCH2=$(npc archive run --seq $SEQ)
     if [ "$(printf '%s' "$ARCH2" | jq -r '.ok')" != "true" ]; then
