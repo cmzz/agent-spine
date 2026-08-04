@@ -503,6 +503,14 @@ def record_timeout(args: argparse.Namespace) -> None:
     """``npc agent record-timeout (--seq N | --change ID) --phase X``。
 
     递增该 phase 的 timeout_retries 并写 timeout_last_ts。返回新的预算。
+
+    change change-wall-clock-budget（design D10，修复 F1）：`--seq` 路径下，
+    若该 phase 当前处于 in-progress（由 `_do_phase_enter` 写入），本次超时
+    以确定性方式关闭该 attempt——写入 status=failed / done_at / duration_ms
+    （= now - started_ms），保留 attempt / prior_attempts_duration_ms 字段不变。
+    这样无论后续是"回到 3a 重派"（`_do_phase_enter` 据此把本次 duration_ms
+    滚存进新 attempt 的 prior_attempts_duration_ms）还是耗尽收敛（该记录本身
+    即为最终已结束 attempt），累计墙钟预算查询都不会漏算本次已耗用时长。
     """
     try:
         p = _paths.load_paths(args)
@@ -528,8 +536,23 @@ def record_timeout(args: argparse.Namespace) -> None:
             phases = entry.setdefault("phases", {})
             phase_dict = phases.setdefault(phase, {})
             retries = int(phase_dict.get("timeout_retries") or 0) + 1
+            now_iso = _io.now_iso()
+            # 确定性关闭当前 in-progress attempt（修复 F1）：不关闭会导致该记录
+            # 永久停留在 in-progress、duration_ms 缺失——无论下一步是重派（丢失
+            # 本次已耗用时长）还是耗尽收敛（留下无 duration 的悬空记录）。
+            if phase_dict.get("status") == "in-progress":
+                started_ms = phase_dict.get("started_ms")
+                duration_ms = (
+                    max(0, _io.now_ms() - int(started_ms))
+                    if started_ms is not None
+                    else None
+                )
+                phase_dict["status"] = "failed"
+                phase_dict["done_at"] = now_iso
+                phase_dict["duration_ms"] = duration_ms
+                phase_dict["reason"] = "timeout"
             phase_dict["timeout_retries"] = retries
-            phase_dict["timeout_last_ts"] = _io.now_iso()
+            phase_dict["timeout_last_ts"] = now_iso
             captured["retries"] = retries
 
         try:

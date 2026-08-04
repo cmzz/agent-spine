@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -89,18 +90,34 @@ def _scoped_valid_phases(phases: dict) -> dict:
     范围内已结束（``status`` in {"done", "failed"}）phase 的 ``duration_ms``/
     ``prior_attempts_duration_ms`` 缺失/非法/为负时 fail-closed 抛
     :class:`BudgetCheckDataError`，不得静默当 0（修复 F3）。
+
+    round-1 fix（F5/F7）：
+    - phase 值本身 MUST 是字典；`False`/`0`/`""` 等 falsy 非字典值不得被
+      `v or {}` 悄悄伪装成"合法空在途记录"而被跳过——一律 fail-closed 拒绝。
+    - `duration_ms`/`prior_attempts_duration_ms` MUST 是有限数（`math.isfinite`）；
+      NaN/Infinity 会让求和结果不可判定、且 `NaN >= budget_ms` 恒为 False，
+      可能造成预算门禁 fail-open（放行已损坏的记录），故显式拒绝。
     """
     scoped = {k: v for k, v in phases.items() if _IN_SCOPE_PHASE_RE.match(k)}
     coalesced: dict = {}
     for k, v in scoped.items():
-        entry = v or {}
+        if not isinstance(v, dict):
+            # 修复 F7：`v or {}` 会把 False/0/"" 等非法 phase 值伪装成空字典，
+            # 从而因缺少终态 status 被当作"正常在途记录"静默放行。fail-closed。
+            raise BudgetCheckDataError(
+                f"phase {k!r} 的记录不是字典（fail-closed，不得用 falsy 合并掩盖）：{v!r}"
+            )
+        entry = v
         d = entry.get("duration_ms")
         prior = entry.get("prior_attempts_duration_ms")
         # 终态集合 MUST 唯一定义为 {"done", "failed"}；在途集合为其补集
         # （非 done 且非 failed 的一切取值，含 status 缺失，round-4 spec-fix 修复 F3）。
         status_done = entry.get("status") in ("done", "failed")
         if prior is not None and (
-            isinstance(prior, bool) or not isinstance(prior, (int, float)) or prior < 0
+            isinstance(prior, bool)
+            or not isinstance(prior, (int, float))
+            or not math.isfinite(prior)
+            or prior < 0
         ):
             raise BudgetCheckDataError(
                 f"phase {k!r} 的 prior_attempts_duration_ms 非法：{prior!r}"
@@ -111,13 +128,36 @@ def _scoped_valid_phases(phases: dict) -> dict:
                     f"phase {k!r} 已标记完成但缺少 duration_ms"
                 )
             continue  # 未完成 phase 允许没有 duration_ms（正常在途状态）
-        if isinstance(d, bool) or not isinstance(d, (int, float)) or d < 0:
+        if (
+            isinstance(d, bool)
+            or not isinstance(d, (int, float))
+            or not math.isfinite(d)
+            or d < 0
+        ):
             raise BudgetCheckDataError(
                 f"phase {k!r} 的 duration_ms 非法：{d!r}"
             )
         # 贡献值 = 本次尝试时长 + 此前全部已结束尝试滚存时长（design D10，修复 F1）
         coalesced[k] = {"duration_ms": d + int(prior or 0)}
     return coalesced
+
+
+def _require_phases_dict(entry: dict) -> dict:
+    """从 progress 条目取 ``phases`` 字段，强制校验为字典（修复 F7）。
+
+    `entry.get("phases") or {}` 会把损坏的顶层 `phases`（如 `False`/`0`/`""`）
+    悄悄伪装成"尚无任何 phase"的合法初始态，从而在门禁/结算观测两条路径上
+    fail-open。缺失（``None``）视为合法初始态（未开始任何 phase），非字典
+    的其余取值一律 fail-closed 拒绝。
+    """
+    phases = entry.get("phases")
+    if phases is None:
+        return {}
+    if not isinstance(phases, dict):
+        raise BudgetCheckDataError(
+            f"progress[seq].phases 不是字典（fail-closed，不得用 falsy 合并掩盖）：{phases!r}"
+        )
+    return phases
 
 
 def budget_check(args: argparse.Namespace) -> None:
@@ -156,11 +196,15 @@ def budget_check(args: argparse.Namespace) -> None:
         )
         return
     entry = progress[args.seq - 1]
-    phases = entry.get("phases") or {}
 
     try:
+        phases = _require_phases_dict(entry)
         scoped = _scoped_valid_phases(phases)
         cfg = load_config(p.repo_root)
+        # 换算纳入受控错误处理（修复 F11）：config 侧已校验 wall_clock_budget_hours
+        # 是有限正数且换算后 ≥1ms，此处的 int() 截断不会把正预算截为零；万一仍有
+        # 意外（如未来配置校验被绕过），异常同样被下方统一 fail-closed 兜底。
+        budget_ms = int(cfg.coder.wall_clock_budget_hours * 3600 * 1000)
     except Exception as e:  # noqa: BLE001 - fail-closed by design（见下）
         # ConfigError 与 BudgetCheckDataError 均是"查询本身未能成功产出判定结果"，
         # MUST NOT 被当作未超限而放行（design D9）。exit code 非 0，不产出任何
@@ -171,7 +215,6 @@ def budget_check(args: argparse.Namespace) -> None:
     # 校验通过后，scoped 内全部贡献值均合法；total_duration_ms 返回 None 仅代表
     # "范围内暂无任何已结束 phase"（如 implement 尚未开始时的首次查询），是合法初始态。
     cumulative_ms = _state.total_duration_ms(scoped) or 0
-    budget_ms = int(cfg.coder.wall_clock_budget_hours * 3600 * 1000)
     exceeded = cumulative_ms >= budget_ms
     if exceeded:
         _telemetry.emit_budget_exceeded(

@@ -130,10 +130,26 @@ def _ensure_phase_in_progress(
     def mutate(state: dict) -> None:
         entry = _get_entry(state, seq)
         phases = entry.setdefault("phases", {})
+        existing = phases.get(phase)
+        # 修复 F1 root-cause 扫描：这条兜底路径与 _do_phase_enter 写入同一份
+        # phases[phase] 结构，覆盖同名 phase 的既有已结束记录时同样必须滚存
+        # attempt/prior_attempts_duration_ms（design D10），否则该记录若恰好是
+        # record-timeout 关闭过的 attempt（已带 duration_ms），会被这里的兜底
+        # enter 静默清零——与 F1 是同一类丢失，只是触发路径不同（主 session
+        # 漏调显式 phase enter 时才会命中）。
+        prior_ms = 0
+        attempt_n = 1
+        if existing:
+            prior_ms = int(existing.get("prior_attempts_duration_ms") or 0)
+            if existing.get("duration_ms") is not None:
+                prior_ms += int(existing["duration_ms"])
+            attempt_n = int(existing.get("attempt") or 1) + 1
         phases[phase] = {
             "status": "in-progress",
             "started_at": fallback_iso,
             "started_ms": fallback_ms,
+            "attempt": attempt_n,
+            "prior_attempts_duration_ms": prior_ms,
         }
 
     _state.update_state(p.state_json, p.state_md, mutate)
@@ -441,7 +457,10 @@ def _emit_budget_settlement_observation(
     """
     state = _state.read_state(p.state_json)
     entry = _get_entry(state, seq)
-    phases = entry.get("phases") or {}
+    # 修复 F7 root-cause 扫描：与 events.py::budget_check 共用同一份顶层 phases
+    # 字典校验，避免此处独立一份 `entry.get("phases") or {}` 把损坏值伪装成
+    # 合法初始态（该 helper 抛出的 BudgetCheckDataError 由调用方兜底捕获）。
+    phases = _events._require_phases_dict(entry)
     scoped = _events._scoped_valid_phases(phases)
     cumulative_ms = _state.total_duration_ms(scoped) or 0
     cfg = load_config(p.repo_root)
@@ -516,6 +535,14 @@ def _do_review_phase_exit_and_trend(
             new_phase["started_at"] = started_at
         if started_ms is not None:
             new_phase["started_ms"] = started_ms
+        # 保留本次尝试的 attempt/prior_attempts_duration_ms（design D10，修复 F2）：
+        # 与 _do_phase_exit 同一套契约——同名 review-rN 首次失败重试后成功时，
+        # 若不保留这两个字段，_do_phase_enter 已滚存的此前失败尝试时长会在这里
+        # 被整体覆盖丢弃，累计墙钟预算只能看到最后一次尝试的时长。
+        if "attempt" in cur:
+            new_phase["attempt"] = cur["attempt"]
+        if "prior_attempts_duration_ms" in cur:
+            new_phase["prior_attempts_duration_ms"] = cur["prior_attempts_duration_ms"]
 
         phases[phase] = new_phase
 

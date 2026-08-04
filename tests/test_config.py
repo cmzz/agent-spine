@@ -278,6 +278,53 @@ def test_wall_clock_budget_hours_bool_rejected(tmp_path):
         load_config(repo)
 
 
+# ------------------------------------------------------------
+# round-1 fix（F11）：NaN/Infinity 与换算后 <1ms 的极小正数
+# ------------------------------------------------------------
+
+
+def test_wall_clock_budget_hours_nan_rejected(tmp_path):
+    # 原有"正数"校验（`<= 0`）不能拒绝 NaN（`nan <= 0` 恒为 False），TOML 浮点
+    # 可直接表达 nan 字面量；必须显式 math.isfinite 校验。
+    from npc.config import load_config, ConfigError
+    repo = _write_cfg(tmp_path, "[coder]\nwall_clock_budget_hours = nan\n")
+    with pytest.raises(ConfigError, match="wall_clock_budget_hours"):
+        load_config(repo)
+
+
+def test_wall_clock_budget_hours_infinity_rejected(tmp_path):
+    from npc.config import load_config, ConfigError
+    repo = _write_cfg(tmp_path, "[coder]\nwall_clock_budget_hours = inf\n")
+    with pytest.raises(ConfigError, match="wall_clock_budget_hours"):
+        load_config(repo)
+
+
+def test_wall_clock_budget_hours_negative_infinity_rejected(tmp_path):
+    from npc.config import load_config, ConfigError
+    repo = _write_cfg(tmp_path, "[coder]\nwall_clock_budget_hours = -inf\n")
+    with pytest.raises(ConfigError, match="wall_clock_budget_hours"):
+        load_config(repo)
+
+
+def test_wall_clock_budget_hours_sub_millisecond_rejected(tmp_path):
+    # 换算为毫秒后 <1ms 的极小正预算：events.py::budget_check 的
+    # `int(hours * 3600 * 1000)` 会把它截断为 0——此后任何累计值（哪怕 0）都
+    # 立即判定超限，门禁在首个 phase 尚未产生任何时长前就恒定拒绝。必须在
+    # 配置加载阶段快速失败，而非放任下游截断。
+    from npc.config import load_config, ConfigError
+    repo = _write_cfg(tmp_path, "[coder]\nwall_clock_budget_hours = 0.0000001\n")
+    with pytest.raises(ConfigError, match="wall_clock_budget_hours"):
+        load_config(repo)
+
+
+def test_wall_clock_budget_hours_exactly_one_millisecond_accepted(tmp_path):
+    # 换算恰为 1ms（下限边界）：MUST 被接受，不得误伤合法的最小配置值。
+    from npc.config import load_config
+    repo = _write_cfg(tmp_path, "[coder]\nwall_clock_budget_hours = 0.0000002777777778\n")
+    cfg = load_config(repo)
+    assert cfg.coder.wall_clock_budget_hours > 0
+
+
 # ============================================================
 # [verify].rerun_tests 配置项（wire-verify-tests task 1.2）
 # ============================================================

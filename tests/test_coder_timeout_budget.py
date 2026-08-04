@@ -16,7 +16,10 @@ import pytest
 
 from npc import agent as _agent
 from npc import auto_decide as _auto_decide
+from npc import events as _events
+from npc import pipeline as _pipeline
 from npc import state as _state
+from npc import _io
 
 
 # ============================================================
@@ -529,6 +532,97 @@ class TestFixExhaustedControlFlow:
 # 3.7  守卫测试：spine-run.md error-handling — budget/record-timeout 失败路径
 #      覆盖 F1 finding：deferred=true 路径必须校验 exit code + .ok + timeout_sec
 # ============================================================
+
+
+class TestRecordTimeoutClosesAttemptDuration:
+    """round-1 fix（F1）真实回归：record-timeout → 重派 → 成功/耗尽 完整链路。
+
+    修复前，``record_timeout`` 只递增 ``timeout_retries``，从不关闭当前
+    in-progress attempt——超时耗用的真实时长永远不落盘。这里驱动实际的
+    ``_do_phase_enter`` / ``agent.record_timeout`` / ``_do_phase_exit`` 代码路径
+    （不是 mock），用可控的 ``_io.now_ms`` 序列断言：(a) 超时后该 attempt 被
+    确定性关闭并写入 duration_ms；(b) 重派后的新 attempt 正确滚存了它；
+    (c) 最终累计墙钟预算查询包含两次尝试的时长总和，一次都不丢。
+    """
+
+    def test_timeout_then_retry_then_success_accumulates_both_durations(
+        self, env_setup, capsys, make_args, monkeypatch
+    ):
+        _bootstrap(env_setup, capsys, make_args, "cid-timeout-chain")
+
+        t0 = 1_700_000_000_000
+        # 序列：enter#1(t0) → record-timeout 关闭#1(t0+100) →
+        #       enter#2(t0+100) → exit#2 done(t0+100+50)
+        times = iter([t0, t0 + 100, t0 + 100, t0 + 150])
+        monkeypatch.setattr(_io, "now_ms", lambda: next(times))
+
+        # 1) 第一次 attempt 进入 in-progress
+        _pipeline._do_phase_enter(env_setup, 1, "implement")
+        capsys.readouterr()
+
+        # 2) 超时：record-timeout 必须确定性关闭该 attempt 并持久化 duration_ms
+        _agent.record_timeout(
+            _mk(env_setup, make_args, seq=1, phase="implement", base=None, mult=None, max_sec=None)
+        )
+        rt_payload = _read_emit(capsys)
+        assert rt_payload["retries"] == 1
+
+        s = json.loads(env_setup.state_json.read_text())
+        ph = s["progress"][0]["phases"]["implement"]
+        assert ph["status"] == "failed", "超时后 attempt 必须被关闭为 failed，不得停留 in-progress"
+        assert ph["duration_ms"] == 100, "关闭时的 duration_ms 必须等于本次 attempt 实际耗用时长"
+        assert ph["reason"] == "timeout"
+
+        # 3) 回到 3a 重派：_do_phase_enter 必须把上一 attempt 的 duration_ms 滚存
+        _pipeline._do_phase_enter(env_setup, 1, "implement")
+        s = json.loads(env_setup.state_json.read_text())
+        ph = s["progress"][0]["phases"]["implement"]
+        assert ph["attempt"] == 2
+        assert ph["prior_attempts_duration_ms"] == 100, (
+            "重派后的新 attempt 必须滚存上一次超时已耗用的 100ms，不得归零"
+        )
+
+        # 4) 第二次尝试成功收尾
+        _pipeline._do_phase_exit(env_setup, 1, "implement", status="done")
+        s = json.loads(env_setup.state_json.read_text())
+        ph = s["progress"][0]["phases"]["implement"]
+        assert ph["duration_ms"] == 50
+        assert ph["prior_attempts_duration_ms"] == 100
+
+        # 5) 累计墙钟预算查询必须看到两次尝试的时长总和（100+50=150），一次不丢
+        _events.budget_check(_mk(env_setup, make_args, seq=1, phase="review-r0"))
+        bc_payload = _read_emit(capsys)
+        assert bc_payload["cumulative_ms"] == 150
+
+    def test_timeout_exhausted_without_retry_still_persists_duration(
+        self, env_setup, capsys, make_args, monkeypatch
+    ):
+        """耗尽收敛路径（不再重派）：最后一次超时关闭的 attempt 仍必须留下
+        可查的 duration_ms，不得留下悬空的 in-progress 记录。"""
+        _bootstrap(env_setup, capsys, make_args, "cid-timeout-exhaust")
+
+        t0 = 1_700_000_000_000
+        times = iter([t0, t0 + 42])
+        monkeypatch.setattr(_io, "now_ms", lambda: next(times))
+
+        _pipeline._do_phase_enter(env_setup, 1, "fix-r1")
+        capsys.readouterr()
+        _agent.record_timeout(
+            _mk(env_setup, make_args, seq=1, phase="fix-r1", base=None, mult=None, max_sec=None)
+        )
+        capsys.readouterr()
+
+        s = json.loads(env_setup.state_json.read_text())
+        ph = s["progress"][0]["phases"]["fix-r1"]
+        assert ph["status"] == "failed"
+        assert ph["duration_ms"] == 42
+
+        # 结算查询不得因为这条已关闭记录而报 BudgetCheckDataError（fail-closed
+        # 只拒绝损坏数据，不拒绝正常已结束记录）。
+        _events.budget_check(_mk(env_setup, make_args, seq=1, phase="review-r1"))
+        bc_payload = _read_emit(capsys)
+        assert bc_payload["ok"] is True
+        assert bc_payload["cumulative_ms"] == 42
 
 
 class TestSpineRunErrorHandlingGuard:

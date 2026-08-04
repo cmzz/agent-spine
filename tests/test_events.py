@@ -313,6 +313,105 @@ def test_budget_check_config_error_fails_closed(env_setup, capsys, make_args, tm
     assert payload["ok"] is False
 
 
+# ============================================================
+# round-1 fix（F5）：NaN/Infinity duration 必须 fail-closed，不得 fail-open
+# ============================================================
+
+
+def test_budget_check_nan_duration_ms_fails_closed(env_setup, capsys, make_args):
+    """NaN duration_ms：`nan < 0` 恒为 False，若只靠大小比较会静默放行，
+    随后 `NaN >= budget_ms` 也恒为 False，可能产出 exceeded=False 的损坏判定
+    （fail-open）。修复后必须显式拒绝，走 budget_check_failed。"""
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    _set_phases(
+        env_setup.state_json, 1, {"implement": {"status": "done", "duration_ms": float("nan")}}
+    )
+    with pytest.raises(SystemExit):
+        _events.budget_check(make_args(seq=1, phase="review-r0"))
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["error"] == "budget_check_failed"
+    assert payload["ok"] is False
+
+
+def test_budget_check_infinity_duration_ms_fails_closed(env_setup, capsys, make_args):
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    _set_phases(
+        env_setup.state_json,
+        1,
+        {"implement": {"status": "done", "duration_ms": float("inf")}},
+    )
+    with pytest.raises(SystemExit):
+        _events.budget_check(make_args(seq=1, phase="review-r0"))
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["error"] == "budget_check_failed"
+
+
+def test_budget_check_nan_prior_attempts_duration_ms_fails_closed(env_setup, capsys, make_args):
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    _set_phases(
+        env_setup.state_json,
+        1,
+        {
+            "implement": {
+                "status": "done",
+                "duration_ms": 100,
+                "prior_attempts_duration_ms": float("nan"),
+            }
+        },
+    )
+    with pytest.raises(SystemExit):
+        _events.budget_check(make_args(seq=1, phase="review-r0"))
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["error"] == "budget_check_failed"
+
+
+# ============================================================
+# round-1 fix（F7）：falsy 非字典 phase 值 / 顶层 phases 必须 fail-closed
+# ============================================================
+
+
+def test_budget_check_falsy_phase_value_fails_closed(env_setup, capsys, make_args):
+    """`{"implement": False}` 此前会被 `v or {}` 伪装成空字典 → 因缺少终态
+    status 被当作正常在途记录跳过 → 贡献 0 且判定 exceeded=False（fail-open）。
+    修复后必须 fail-closed，走 budget_check_failed。"""
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    _set_phases(env_setup.state_json, 1, {"implement": False})
+    with pytest.raises(SystemExit):
+        _events.budget_check(make_args(seq=1, phase="review-r0"))
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["error"] == "budget_check_failed"
+    assert payload["ok"] is False
+
+
+@pytest.mark.parametrize("bad_value", [0, ""])
+def test_budget_check_falsy_phase_value_zero_and_empty_string_fail_closed(
+    env_setup, capsys, make_args, bad_value
+):
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    _set_phases(env_setup.state_json, 1, {"implement": bad_value})
+    with pytest.raises(SystemExit):
+        _events.budget_check(make_args(seq=1, phase="review-r0"))
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["error"] == "budget_check_failed"
+
+
+def test_budget_check_top_level_phases_falsy_non_dict_fails_closed(
+    env_setup, capsys, make_args
+):
+    """顶层 `progress[seq-1].phases` 本身是 `False`（不是某个 phase 键的值）
+    时，`entry.get("phases") or {}` 同样会悄悄伪装成"尚无任何 phase"的
+    合法初始态。修复后必须 fail-closed。"""
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    state["progress"][0]["phases"] = False
+    env_setup.state_json.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    with pytest.raises(SystemExit):
+        _events.budget_check(make_args(seq=1, phase="review-r0"))
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["error"] == "budget_check_failed"
+    assert payload["ok"] is False
+
+
 def test_budget_check_prior_attempts_coalesced(env_setup, capsys, make_args):
     # design D10：同名 phase 重复尝试各自计入累计。
     _bootstrap(env_setup, capsys, make_args, "add-foo")

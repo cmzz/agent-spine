@@ -170,3 +170,57 @@ def test_recurred_categories_functions_removed():
     assert not hasattr(_trend, "recurred_category_names")
     assert not hasattr(_trend, "_fix_scanned_ordered")
     assert not hasattr(_trend, "_parse_scanned_csv")
+
+
+# ============================================================
+# round-1 fix（F9）：category_recurrence_after_sweep_claim 拆除后的行为回归
+#
+# 下面三个测试复用此前被删除的 test_recurred_categories_* 用例中的 phases
+# 输入形态（跨轮命中 / 中断重置 / 缺失自报），用「拆除后唯一存活的同源信号」
+# category_streaks 做正向断言，证明：(a) 删除复现检测不是靠巧合躲过其它
+# 逻辑分支——同一份 phases 输入下 streaks 计算结果仍确定、正确；(b) fix-rN
+# 的 categories_scanned 自报字段（无论存在/缺失/为 "-"）不会渗入 streaks
+# 计算——streaks 只读 review-rN.categories，与 recurred_categories 曾经耦合
+# fix-rN 自报的行为彻底解耦。仅靠 hasattr 反断言无法覆盖这两点。
+# ============================================================
+
+
+def test_streaks_unaffected_by_fix_self_report_cross_round_shape():
+    # 对应已删除的 test_recurred_categories_cross_round_hit：fix-r1 自报
+    # error-handling 后 review-r1 再次命中——旧代码会判定为"复现"；新代码
+    # 不再有复现概念，但 category_streaks 必须仍将其识别为连续 2 轮命中。
+    phases = {
+        "review-r0": _review(["error-handling"]),
+        "fix-r1": _fix("error-handling"),
+        "review-r1": _review(["error-handling"]),
+    }
+    assert _trend.category_streaks(phases) == {"error-handling": 2}
+
+
+def test_streaks_unaffected_by_fix_self_report_missing_shape():
+    # 对应已删除的 test_recurred_categories_missing_self_report_no_verdict：
+    # fix-r1 的 categories_scanned 为 "-" 或整个键缺失，均不影响 streaks 只读
+    # review-rN.categories 的既有行为。
+    phases = {
+        "review-r0": _review(["error-handling"]),
+        "fix-r1": _fix("-"),
+        "review-r1": _review(["error-handling"]),
+    }
+    assert _trend.category_streaks(phases) == {"error-handling": 2}
+
+    phases["fix-r1"] = {}  # 完全无 categories_scanned key
+    assert _trend.category_streaks(phases) == {"error-handling": 2}
+
+
+def test_streaks_reset_on_interrupt_even_with_fix_self_report_between():
+    # 对应已删除的 test_recurred_categories_trigger_round_not_evidence：
+    # review-r0 命中、fix-r1 自报、review-r1 未命中（换成别的 category）——
+    # streaks 必须按"最近一轮"重新计算，不残留 error-handling 的历史命中。
+    phases = {
+        "review-r0": _review(["error-handling"]),
+        "fix-r1": _fix("error-handling"),
+        "review-r1": _review(["validation"]),
+    }
+    streaks = _trend.category_streaks(phases)
+    assert "error-handling" not in streaks
+    assert streaks["validation"] == 1

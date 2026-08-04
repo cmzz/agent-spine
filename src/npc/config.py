@@ -27,6 +27,7 @@ TOML 示例：
 
 from __future__ import annotations
 
+import math
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -199,11 +200,24 @@ class CoderConfig:
         if (
             not isinstance(self.wall_clock_budget_hours, (int, float))
             or isinstance(self.wall_clock_budget_hours, bool)
+            or not math.isfinite(self.wall_clock_budget_hours)
             or self.wall_clock_budget_hours <= 0
         ):
+            # 修复 F11：正数校验本身不能拒绝 NaN/Infinity（TOML 浮点均可表达二者，
+            # 且 `nan <= 0` 恒为 False，会绕过原有校验），显式要求有限数。
             raise ConfigError(
-                f"[coder].wall_clock_budget_hours 必须是正数，得到："
+                f"[coder].wall_clock_budget_hours 必须是有限正数，得到："
                 f"{self.wall_clock_budget_hours!r}"
+            )
+        # 换算为毫秒后 < 1ms 的极小正预算会被 events.py::budget_check 的
+        # `int(hours * 3600 * 1000)` 截断为 0——此时任何累计值（哪怕 0）都会
+        # 立即判定超限，门禁在首个 phase 尚未产生任何时长前就恒定拒绝，属于
+        # 配置层面的边界错误，MUST 在此处快速失败而非放任下游截断（修复 F11）。
+        _budget_ms = self.wall_clock_budget_hours * 3600 * 1000
+        if _budget_ms < 1:
+            raise ConfigError(
+                f"[coder].wall_clock_budget_hours 换算为毫秒后必须 ≥1ms，得到："
+                f"{self.wall_clock_budget_hours!r} 小时 ≈ {_budget_ms!r} ms"
             )
 
 

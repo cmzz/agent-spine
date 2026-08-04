@@ -18,6 +18,7 @@ from npc import paths as _paths
 from npc import state as _state
 from npc import verify as _verify
 from npc import config as _config
+from npc import events as _events
 
 
 # ============================================================
@@ -311,6 +312,35 @@ def test_claude_generated_code_diff_identity_uses_configured_engine(
     assert calls == ["claude"]
 
 
+def test_ensure_phase_in_progress_preserves_prior_duration_on_fallback_reenter(
+    env_setup, make_args, capsys
+):
+    """root-cause 扫描（F1，category=retry）：``_ensure_phase_in_progress``
+    与 ``_do_phase_enter`` 写入同一份 ``phases[phase]`` 结构，覆盖一条已结束的
+    fix-rN 记录（如 record-timeout 关闭过、带 duration_ms）时同样必须滚存
+    attempt/prior_attempts_duration_ms，不得因为这是"漏调 phase enter 的兜底
+    路径"就悄悄退化为从零开始。"""
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+
+    def mutate(state):
+        state["progress"][0]["phases"]["fix-r1"] = {
+            "status": "failed",
+            "duration_ms": 100,
+            "reason": "timeout",
+        }
+
+    _state.update_state(env_setup.state_json, env_setup.state_md, mutate)
+
+    triggered = _pipeline._ensure_phase_in_progress(env_setup, 1, "fix-r1")
+    assert triggered is True
+
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    ph = state["progress"][0]["phases"]["fix-r1"]
+    assert ph["status"] == "in-progress"
+    assert ph["attempt"] == 2
+    assert ph["prior_attempts_duration_ms"] == 100
+
+
 def test_fix_phase_exit_retains_generator_backend(
     env_setup, make_args, capsys
 ):
@@ -414,9 +444,76 @@ def test_do_phase_enter_legacy_record_without_duration_zeroes(
     assert ph["prior_attempts_duration_ms"] == 0
 
 
+def test_review_phase_exit_retry_preserves_attempt_and_prior_duration(
+    env_setup, make_args, capsys
+):
+    """round-1 fix（F2）真实回归：同一 review-rN 首次失败重试后成功，最终累计
+    必须包含两次尝试的时长，不得被 ``_do_review_phase_exit_and_trend`` 重建
+    成功记录时整体覆盖丢弃。
+
+    驱动真实代码路径（非 mock）：
+    ``_do_phase_enter`` → ``_do_phase_exit(status="failed")``（首次失败）→
+    ``_do_phase_enter``（同名 phase 重新进入，滚存 prior）→
+    ``_do_review_phase_exit_and_trend``（重试后成功，之前这里会丢弃 attempt/
+    prior_attempts_duration_ms）。
+    """
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+
+    # 首次尝试：review-r1 失败
+    _pipeline._do_phase_enter(env_setup, 1, "review-r1")
+    _pipeline._do_phase_exit(env_setup, 1, "review-r1", status="failed")
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    first_duration = state["progress"][0]["phases"]["review-r1"]["duration_ms"]
+    assert first_duration is not None
+
+    # 重试：同名 phase 重新进入 → 滚存 prior，attempt=2
+    _pipeline._do_phase_enter(env_setup, 1, "review-r1")
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    ph = state["progress"][0]["phases"]["review-r1"]
+    assert ph["attempt"] == 2
+    assert ph["prior_attempts_duration_ms"] == first_duration
+
+    # 第二次尝试成功：走 review 专用的 phase-exit + trend 结算路径
+    _pipeline._do_review_phase_exit_and_trend(
+        env_setup, 1, "review-r1", {"blocking": 0, "categories": [], "verdict": "approve"}
+    )
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    ph = state["progress"][0]["phases"]["review-r1"]
+    assert ph["status"] == "done"
+    # 修复 F2 的核心断言：attempt/prior_attempts_duration_ms 必须被保留，
+    # 不得被这里重建的 done 记录整体覆盖丢弃。
+    assert ph["attempt"] == 2
+    assert ph["prior_attempts_duration_ms"] == first_duration
+
+    # 累计墙钟预算查询必须看到两次尝试的时长总和，不是只有最后一次
+    second_duration = ph["duration_ms"]
+    scoped = _events._scoped_valid_phases(state["progress"][0]["phases"])
+    assert scoped["review-r1"]["duration_ms"] == first_duration + second_duration
+
+
 # ============================================================
 # change change-wall-clock-budget task 4b/4c：结算观测（design D11/D13）
 # ============================================================
+
+
+def _force_elapsed_ms(monkeypatch, target, elapsed_ms: int) -> None:
+    """确定性推进 `target._io.now_ms()`：enter 用 t0，exit 用 t0+elapsed_ms。
+
+    round-1 fix（F11 副作用修复）：config 侧现在 fail-closed 拒绝换算后
+    <1ms 的预算（修复 F11），原先靠 `wall_clock_budget_hours=0.0000001`
+    （换算 ≈0.36ms，本身已是被本轮修复堵住的非法取值）在极短真实耗时下
+    仍能可靠触发"超限"的技巧不再成立；改为显式控制 `now_ms()` 序列，
+    配合下方合法的最小预算（换算恰为 1ms）确定性触发 exceeded，不依赖
+    真实测试执行耗时、也不依赖已被判定非法的配置输入。
+    """
+    t0 = 1_700_000_000_000
+    calls = {"n": 0}
+
+    def fake_now_ms():
+        calls["n"] += 1
+        return t0 if calls["n"] == 1 else t0 + elapsed_ms
+
+    monkeypatch.setattr(target._io, "now_ms", fake_now_ms)
 
 
 def test_do_phase_exit_done_triggers_settlement_observation_when_over_budget(
@@ -433,9 +530,12 @@ def test_do_phase_exit_done_triggers_settlement_observation_when_over_budget(
         _pipeline,
         "load_config",
         lambda repo_root, **kw: _config.Config(
-            coder=_config.CoderConfig(wall_clock_budget_hours=0.0000001)
+            # 换算为毫秒后恰为下限 1ms（config 侧 F11 校验的合法边界）；
+            # 配合 _force_elapsed_ms 确定性制造 >1ms 耗时，可靠触发 exceeded。
+            coder=_config.CoderConfig(wall_clock_budget_hours=1 / 3_600_000)
         ),
     )
+    _force_elapsed_ms(monkeypatch, _pipeline, elapsed_ms=5)
     _pipeline._do_phase_enter(env_setup, 1, "implement")
     _pipeline._do_phase_exit(env_setup, 1, "implement", status="done")
     assert len(calls) == 1
@@ -456,9 +556,10 @@ def test_do_phase_exit_failed_also_triggers_settlement_observation(
         _pipeline,
         "load_config",
         lambda repo_root, **kw: _config.Config(
-            coder=_config.CoderConfig(wall_clock_budget_hours=0.0000001)
+            coder=_config.CoderConfig(wall_clock_budget_hours=1 / 3_600_000)
         ),
     )
+    _force_elapsed_ms(monkeypatch, _pipeline, elapsed_ms=5)
     _pipeline._do_phase_enter(env_setup, 1, "implement")
     _pipeline._do_phase_exit(env_setup, 1, "implement", status="failed")
     assert len(calls) == 1
@@ -2322,6 +2423,44 @@ def test_review_phase_exit_duration_blocking_trend_categories_seen_still_work(
     entry = state["progress"][0]
     assert entry["categories_seen"] == ["b"]
     assert entry["phases"]["review-r0"]["status"] == "done"
+
+
+def test_review_phase_exit_repeat_category_emits_no_recurrence_telemetry(
+    env_setup, make_args, capsys, monkeypatch
+):
+    """round-1 fix（F9）：曾经会触发 emit_category_recurrence 的确切场景
+    （fix-r1 自报 error-handling 后 review-r1 再次命中）拆除后，
+    整条 review phase-exit 路径 MUST NOT 再产出任何带 "recurrence" 字样的
+    telemetry kind——不是靠 emit_category_recurrence 函数已不存在这一点侥幸
+    通过，而是穷举本次调用实际 emit 的每一条事件逐一核验。
+    """
+    p = env_setup
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    _seed_phases(
+        p, 1,
+        {
+            "review-r0": {"status": "done", "blocking": 1, "categories": ["error-handling"]},
+            "fix-r1": {"status": "done", "categories_scanned": "error-handling"},
+        },
+    )
+    emitted: list[dict] = []
+    real_emit_event = _pipeline._telemetry.emit_event
+
+    def _capture_emit_event(record, **kwargs):
+        emitted.append(dict(record))
+        return real_emit_event(record, **kwargs)
+
+    monkeypatch.setattr(_pipeline._telemetry, "emit_event", _capture_emit_event)
+
+    _pipeline._do_review_phase_exit_and_trend(
+        p, 1, "review-r1",
+        {"blocking": 1, "categories": ["error-handling"], "verdict": "x"},
+    )
+
+    assert emitted, "本次调用应至少 emit 一条 telemetry 事件（结算观测），否则本测试未真正触发被观测路径"
+    for record in emitted:
+        kind = str(record.get("kind") or "")
+        assert "recurrence" not in kind, f"意外的复现相关 telemetry：{record}"
 
 
 # ============================================================
