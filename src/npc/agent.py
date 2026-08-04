@@ -16,7 +16,7 @@ import argparse
 import json
 from pathlib import Path
 
-from . import _io, paths as _paths, pipeline as _pipeline, telemetry as _telemetry, templates, trend as _trend
+from . import _io, paths as _paths, telemetry as _telemetry, templates, trend as _trend
 from .config import load_config
 from .fixer import render_findings
 from .review import parse_review
@@ -504,33 +504,16 @@ def record_timeout(args: argparse.Namespace) -> None:
 
     递增该 phase 的 timeout_retries 并写 timeout_last_ts。返回新的预算。
 
-    change change-wall-clock-budget（design D10，round-1 修复 F1）：`--seq` 路径下，
-    若该 phase 当前处于 in-progress（由 `_do_phase_enter` 写入），本次超时
-    以确定性方式关闭该 attempt——写入 status=failed / done_at / duration_ms
-    （= now - started_ms），保留 attempt / prior_attempts_duration_ms 字段不变。
-    这样无论后续是"回到 3a 重派"（`_do_phase_enter` 据此把本次 duration_ms
-    滚存进新 attempt 的 prior_attempts_duration_ms）还是耗尽收敛（该记录本身
-    即为最终已结束 attempt），累计墙钟预算查询都不会漏算本次已耗用时长。
-
-    round-2 修复 F2（同一 phase 内连续多次超时不重新 phase-enter）：fix 内层
-    重试循环（spine-run.md 475-488）第一次超时后把 phase 关闭为 failed，
-    第 2～N 次超时并不会重新 `_do_phase_enter`，只在同一份已 failed 的
-    phase_dict 上再次调用本函数。此时若仍只看 `status == "in-progress"`，
-    第 2 次起的超时只会递增 `timeout_retries`、不再结算任何时长——那段"关闭
-    上一次 attempt 之后、到本次超时为止"的真实耗时会被永久遗漏；若最终
-    `record_fix`/`_ensure_phase_in_progress` 重开该 phase，又会以第一次
-    关闭时的 `duration_ms` 为唯一贡献值，与实际总耗时不符。修复：把已关闭的
-    `duration_ms` 滚存进 `prior_attempts_duration_ms`，以上一次关闭时刻
-    （`done_ms`/`done_at`）为新起点重新计时——保证连续多次超时里，每一段
-    真实耗用的时长都恰好被计入一次（不遗漏、不重复），语义与 `_do_phase_enter`
-    的跨 attempt 滚存完全对称。
-
-    round-2 修复 F3：本函数产生的失败终态（无论首次关闭还是链式关闭）都必须
-    经过与 `_do_phase_exit` 相同的结算观测入口 `_run_budget_settlement_observation_safely`
-    ——否则若本次超时恰好令累计时长跨过预算且同时耗尽（不再有下一次
-    `budget-check`），永远不会产出 `phase.budget_exceeded(checkpoint=phase-exit-settlement)`
-    记录，超时路径上的预算跨线将完全不可观察。该结算观测函数自身已是纯观测、
-    永不抛出异常（design D13），可安全在 state 落盘成功后直接调用。
+    change change-wall-clock-budget（design D-2，round-3 review 修复 F2）：本函数
+    MUST NOT 与累计墙钟预算门禁耦合——不关闭 phase attempt、不计算/滚存
+    duration_ms、不触发预算结算观测。这些职责已按 design D10/D11 全部下沉到
+    ``pipeline.py`` 的 ``_do_phase_enter``/``_do_phase_exit``（真实 respawn 发生
+    在编排层重新调用 ``npc implement/fix run`` → ``_do_phase_enter`` 的那一刻，
+    由它负责把此前仍处于 in-progress、从未被正式 exit 过的旧 attempt 的已耗用
+    时长滚存进新 attempt 的 ``prior_attempts_duration_ms``；结算观测则完全由
+    ``_do_phase_exit`` 在每一次真实 phase-exit 处触发）。本函数只做它在
+    change-wall-clock-budget 之前就已有的单一职责：单次 agent 调用级别的
+    超时重试计数记账，不感知、不触碰 phase 记录本身。
     """
     try:
         p = _paths.load_paths(args)
@@ -556,51 +539,9 @@ def record_timeout(args: argparse.Namespace) -> None:
             phases = entry.setdefault("phases", {})
             phase_dict = phases.setdefault(phase, {})
             retries = int(phase_dict.get("timeout_retries") or 0) + 1
-            now_iso = _io.now_iso()
-            now_ms = _io.now_ms()
-            status = phase_dict.get("status")
-            if status == "in-progress":
-                # 确定性关闭当前 in-progress attempt（round-1 修复 F1）：不关闭会
-                # 导致该记录永久停留在 in-progress、duration_ms 缺失——无论下一步
-                # 是重派（丢失本次已耗用时长）还是耗尽收敛（留下无 duration 的悬空
-                # 记录）。
-                started_ms = phase_dict.get("started_ms")
-                duration_ms = (
-                    max(0, now_ms - int(started_ms))
-                    if started_ms is not None
-                    else None
-                )
-                phase_dict["status"] = "failed"
-                phase_dict["done_at"] = now_iso
-                phase_dict["done_ms"] = now_ms
-                phase_dict["duration_ms"] = duration_ms
-                phase_dict["reason"] = "timeout"
-            elif status == "failed" and phase_dict.get("reason") == "timeout":
-                # round-2 修复 F2：同一 phase 在两次 record-timeout 之间未被重新
-                # `_do_phase_enter`（fix 内层循环 continue 重派，不推进 N），说明
-                # 上一次超时关闭的 attempt 之后又发起了一次真实 respawn，这次调用
-                # 才是它的关闭点。把上一段已关闭的 duration_ms 滚存进
-                # prior_attempts_duration_ms，再以上一次关闭时刻为新起点计算这一
-                # 段的真实耗时——每段真实耗时恰好计入一次，不遗漏也不重复。
-                prior_ms = int(phase_dict.get("prior_attempts_duration_ms") or 0)
-                prev_duration = phase_dict.get("duration_ms")
-                if prev_duration is not None:
-                    prior_ms += int(prev_duration)
-                ref_ms = phase_dict.get("done_ms")
-                if ref_ms is None:
-                    ref_ms = _pipeline._iso_to_ms(phase_dict.get("done_at"))
-                duration_ms = (
-                    max(0, now_ms - int(ref_ms)) if ref_ms is not None else None
-                )
-                phase_dict["prior_attempts_duration_ms"] = prior_ms
-                phase_dict["done_at"] = now_iso
-                phase_dict["done_ms"] = now_ms
-                phase_dict["duration_ms"] = duration_ms
-                # status/reason 保持 failed/timeout 不变
             phase_dict["timeout_retries"] = retries
-            phase_dict["timeout_last_ts"] = now_iso
+            phase_dict["timeout_last_ts"] = _io.now_iso()
             captured["retries"] = retries
-            captured["change_id"] = entry.get("change_id")
 
         try:
             update_state(p.state_json, p.state_md, mutate)
@@ -611,15 +552,6 @@ def record_timeout(args: argparse.Namespace) -> None:
             _io.emit_error("state_not_found", str(e), exit_code=3)
             return
         retries = captured["retries"]
-        # round-2 修复 F3：本次若关闭/滚存了一次失败终态（无论上面走的是
-        # in-progress 首次关闭还是同状态链式关闭），都必须经过与 `_do_phase_exit`
-        # 相同的结算观测入口，否则超时路径上的预算跨线永远不可观察（design
-        # D11/D13）。该函数自身纯观测、不抛异常、不改变本函数的返回值/副作用。
-        change_id_for_settlement = captured.get("change_id")
-        if change_id_for_settlement:
-            _pipeline._run_budget_settlement_observation_safely(
-                p, seq, phase, change_id_for_settlement
-            )
     elif change_id:
         retries = _bump_spec_timeout_retries(_spec_timeout_state_path(p, change_id), phase)
     else:

@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from npc import agent as _agent
 from npc import pipeline as _pipeline
 from npc import paths as _paths
 from npc import state as _state
@@ -1243,6 +1244,95 @@ def test_record_fix_success(env_setup, make_args, capsys, fake_repo: Path):
     entry = s["progress"][0]
     assert entry["phases"]["fix-r1"]["status"] == "done"
     assert entry["status"] == "in-fix-loop"
+
+
+def test_record_fix_after_two_timeouts_counts_total_duration_exactly_once(
+    env_setup, make_args, capsys, fake_repo: Path, monkeypatch
+):
+    """review round-3 F1 真实回归：真实驱动生产路径 ``record_fix()``（不是
+    直接调用不带 ``fallback_from_phase`` 的 ``_ensure_phase_in_progress``），
+    覆盖"fix-rN 在同一轮内经历两次超时重试、第三次真实 spawn 成功"的完整链路。
+
+    round-3 review 指出：round-1/round-2 让 ``agent.record_timeout`` 关闭/滚存
+    attempt，与 ``record_fix()`` 内部 ``_ensure_phase_in_progress(...,
+    fallback_from_phase=...)`` 的兜底重开逻辑叠加后，会用更早的 review
+    done_at 作为新起点、导致 ``_do_phase_exit`` 计算的 duration_ms 把此前两段
+    超时区间重复计入一次。
+
+    修复后（review round-3 F2 搬迁）：``agent.record_timeout`` 不再触碰 phase
+    记录，fix-rN 在整个内层重试循环期间保持同一条连续 in-progress 记录
+    （``started_ms`` 全程不变）；``record_fix()`` 内部的 ``_ensure_phase_in_progress``
+    因 phase 已是 in-progress 而直接 no-op，不会用任何 fallback 时间覆盖它。
+    最终 ``_do_phase_exit`` 一次性算出的 duration_ms 必须恰好等于
+    "最初 enter 到这次真实成功收尾"之间的真实墙钟耗时——两段超时期间
+    经过的时间只被计入一次，不重复、不遗漏。
+    """
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    (fake_repo / "h2.txt").write_text("z")
+    subprocess.run(["git", "add", "."], cwd=fake_repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "fix"], cwd=fake_repo, check=True)
+    commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=fake_repo, capture_output=True, text=True
+    ).stdout.strip()
+
+    p = env_setup
+    p_with_repo = type(p)(**{**p.__dict__, "repo_root": fake_repo})
+    base = p.run_dir / "001-add-foo"
+    base.mkdir(parents=True, exist_ok=True)
+    summary = base / "round-1.fix.summary.md"
+    summary.write_text("# fix summary\n")
+
+    t0 = 1_700_000_000_000
+    # enter@t0（真实 npc fix run 触发的唯一一次 _do_phase_enter）；两次内层
+    # 超时重试全部不消耗 now_ms（record-timeout 不再触碰 phase 记录）；
+    # 第三次真实 spawn 成功，record_fix 在 t0+500 被调用。
+    times = iter([t0, t0 + 500])
+    monkeypatch.setattr(_pipeline._io, "now_ms", lambda: next(times))
+
+    _pipeline._do_phase_enter(p_with_repo, 1, "fix-r1")
+    capsys.readouterr()
+
+    # 内层循环：两次真实超时重试（驱动真实 agent.record_timeout 代码路径）。
+    _agent.record_timeout(
+        make_args(state_json=str(p.state_json), seq=1, phase="fix-r1", base=None, mult=None, max_sec=None)
+    )
+    capsys.readouterr()
+    _agent.record_timeout(
+        make_args(state_json=str(p.state_json), seq=1, phase="fix-r1", base=None, mult=None, max_sec=None)
+    )
+    capsys.readouterr()
+
+    s = json.loads(p.state_json.read_text())
+    ph = s["progress"][0]["phases"]["fix-r1"]
+    assert ph["status"] == "in-progress", "两次超时后 phase 记录必须仍是同一条连续 in-progress"
+    assert ph.get("timeout_retries") == 2
+
+    # 第三次真实 spawn 成功：驱动真实生产路径 record_fix()（F1 指出的缺口——
+    # 此前的"真实回归"绕过了这个函数，直接调用不带 fallback_from_phase 的
+    # _ensure_phase_in_progress，掩盖了生产路径回归）。
+    result_line = (
+        f"RESULT: commit={commit} fixed=1 tests=pass summary={summary} "
+        f"categories_scanned=validation regressions_added=- notes=-"
+    )
+    result = _pipeline.record_fix(p_with_repo, 1, 1, result_line)
+    assert result["ok"] is True
+
+    s = json.loads(p.state_json.read_text())
+    ph = s["progress"][0]["phases"]["fix-r1"]
+    assert ph["status"] == "done"
+    # 总耗时必须恰好等于 t0 → t0+500 的真实跨度（500ms），不得因为
+    # _ensure_phase_in_progress 的 fallback 分支误用更早的时间戳而重复计入
+    # 此前两段超时区间。attempt 全程保持 1（从未发生过真实 respawn，只是
+    # 同一 attempt 内的内层重试），prior_attempts_duration_ms 保持 0。
+    assert ph["duration_ms"] == 500
+    assert ph.get("prior_attempts_duration_ms", 0) == 0
+    assert ph["attempt"] == 1
+
+    _events.budget_check(
+        make_args(state_json=str(p.state_json), seq=1, phase="review-r1")
+    )
+    bc_payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert bc_payload["cumulative_ms"] == 500
 
 
 # ============================================================

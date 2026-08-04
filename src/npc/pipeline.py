@@ -132,11 +132,15 @@ def _ensure_phase_in_progress(
         phases = entry.setdefault("phases", {})
         existing = phases.get(phase)
         # 修复 F1 root-cause 扫描：这条兜底路径与 _do_phase_enter 写入同一份
-        # phases[phase] 结构，覆盖同名 phase 的既有已结束记录时同样必须滚存
-        # attempt/prior_attempts_duration_ms（design D10），否则该记录若恰好是
-        # record-timeout 关闭过的 attempt（已带 duration_ms），会被这里的兜底
-        # enter 静默清零——与 F1 是同一类丢失，只是触发路径不同（主 session
-        # 漏调显式 phase enter 时才会命中）。
+        # phases[phase] 结构，覆盖同名 phase 的既有已结束记录（如 fixer 真实
+        # 失败后被 _do_phase_exit 正常关闭、带 duration_ms 的记录）时同样必须
+        # 滚存 attempt/prior_attempts_duration_ms（design D10），否则会被这里的
+        # 兜底 enter 静默清零——与 F1 是同一类丢失，只是触发路径不同（主 session
+        # 漏调显式 phase enter 时才会命中）。round-3 review 修复 F2 后，本函数
+        # 的顶层守卫（`cur.status == "in-progress"` 时直接 return False）已排除
+        # "同名 phase 仍是僵尸 in-progress"这一支——那一支的结清职责属于
+        # `_do_phase_enter`（真实 respawn 的唯一落点，见其 docstring），不属于
+        # 本函数。
         prior_ms = 0
         attempt_n = 1
         if existing:
@@ -255,6 +259,16 @@ def _do_phase_enter(
     二次尝试），把上一条已存在记录已经产生的贡献值（`duration_ms` +
     `prior_attempts_duration_ms`）滚存进新记录的 `prior_attempts_duration_ms`
     字段，不得丢弃——否则累计墙钟预算查询会永久漏算更早尝试的时长。
+
+    round-3 review 修复 F1/F2（真实 respawn 是本函数的唯一职责边界，design D-2）：
+    上一条记录也可能仍停留在 ``status=in-progress``、从未经历过任何正式
+    ``_do_phase_exit``——典型场景是单次 agent 超时后编排层直接回到本函数重新
+    发起 respawn（``npc agent record-timeout`` 按 D-2 裁决只做重试计数、绝不
+    触碰 phase 记录本身，见 agent.py）。这种"僵尸 in-progress"记录同样必须在
+    真实 respawn 发生的这一刻被结清：用它自己的 ``started_ms`` 到"现在"（本次
+    重新进入）之间的真实耗时滚存进新 attempt 的 `prior_attempts_duration_ms`，
+    否则这段已耗用的墙钟时长会被永久遗漏——与是否由超时触发无关，任何未经
+    正常 exit 的既有 attempt 都按同一规则兜底结清。
     """
     _events._validate_phase(phase)
     started_at = _io.now_iso()
@@ -278,6 +292,13 @@ def _do_phase_enter(
             prior_ms = int(existing.get("prior_attempts_duration_ms") or 0)
             if existing.get("duration_ms") is not None:
                 prior_ms += int(existing["duration_ms"])
+            elif existing.get("status") == "in-progress":
+                # round-3 review 修复 F1/F2：上一条记录从未被正式 exit（僵尸
+                # in-progress，典型为超时后真实 respawn），用它自身的
+                # started_ms 到本次重新进入这一刻结清已耗用时长。
+                stale_started_ms = _resolve_started_ms(existing)
+                if stale_started_ms is not None:
+                    prior_ms += max(0, started_ms - int(stale_started_ms))
             attempt_n = int(existing.get("attempt") or 1) + 1
         new_phase = {
             "status": "in-progress",
