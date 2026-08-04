@@ -144,13 +144,16 @@ def _ensure_phase_in_progress(
             if existing.get("duration_ms") is not None:
                 prior_ms += int(existing["duration_ms"])
             attempt_n = int(existing.get("attempt") or 1) + 1
-        phases[phase] = {
+        new_phase = {
             "status": "in-progress",
             "started_at": fallback_iso,
             "started_ms": fallback_ms,
             "attempt": attempt_n,
             "prior_attempts_duration_ms": prior_ms,
         }
+        # round-2 fix F1：搬运 timeout_retries/timeout_last_ts，见 _carry_timeout_retry_metadata。
+        _carry_timeout_retry_metadata(existing, new_phase)
+        phases[phase] = new_phase
 
     _state.update_state(p.state_json, p.state_md, mutate)
     base = Path(entry.get("base") or _paths.base_for(p, seq, entry["change_id"]))
@@ -224,6 +227,24 @@ def _get_entry(state: dict, seq: int) -> dict:
     return progress[seq - 1]
 
 
+def _carry_timeout_retry_metadata(existing: dict | None, new_phase: dict) -> None:
+    """把上一条 phase 记录的 timeout_retries/timeout_last_ts 原样搬进新记录（原地修改 new_phase）。
+
+    round-2 fix F1 root-cause：``agent.record_timeout`` 写入的重试计数与
+    ``_do_phase_enter``/``_ensure_phase_in_progress`` 重建同名 phase 记录是两条
+    独立写入路径——后者此前只滚存 duration/attempt，未搬运 timeout 元数据，导致
+    "record-timeout → 回到 3a 重派（_do_phase_enter）→ 下一轮 timeout-budget"读到
+    retries=0，5 次超时耗尽机制永远无法收敛。两个调用点必须共享同一份搬运逻辑，
+    不得各自为政（否则未来新增第三个"重建 phase 记录"的调用点会重新引入同一缺陷）。
+    """
+    if not existing:
+        return
+    if "timeout_retries" in existing:
+        new_phase["timeout_retries"] = existing["timeout_retries"]
+    if "timeout_last_ts" in existing:
+        new_phase["timeout_last_ts"] = existing["timeout_last_ts"]
+
+
 def _do_phase_enter(
     p: _paths.Paths, seq: int, phase: str, *, extra: dict | None = None
 ) -> dict:
@@ -258,14 +279,18 @@ def _do_phase_enter(
             if existing.get("duration_ms") is not None:
                 prior_ms += int(existing["duration_ms"])
             attempt_n = int(existing.get("attempt") or 1) + 1
-        phases[phase] = {
+        new_phase = {
             "status": "in-progress",
             "started_at": started_at,
             "started_ms": started_ms,
             "attempt": attempt_n,
             "prior_attempts_duration_ms": prior_ms,
-            **extra,
         }
+        # round-2 fix F1：搬运 timeout_retries/timeout_last_ts（见 _carry_timeout_retry_metadata）。
+        # 必须在 **extra 之前完成，让显式传入的 extra（若真的携带同名字段）仍可覆盖。
+        _carry_timeout_retry_metadata(existing, new_phase)
+        new_phase.update(extra)
+        phases[phase] = new_phase
         captured["change_id"] = entry["change_id"]
         captured["base"] = entry["base"]
 
@@ -370,6 +395,11 @@ def _do_phase_exit(
             new_phase["attempt"] = cur["attempt"]
         if "prior_attempts_duration_ms" in cur:
             new_phase["prior_attempts_duration_ms"] = cur["prior_attempts_duration_ms"]
+        # round-2 fix F1（三处重建 phases[phase] 的调用点必须共享同一份搬运契约，
+        # 见 _carry_timeout_retry_metadata）：即便本次是最终成功收尾，也不清空
+        # 已发生过的 timeout 元数据——保留可观测性，且避免未来若该 phase 记录
+        # 被再次重入（如 archive force-archive 二次尝试）时静默丢失。
+        _carry_timeout_retry_metadata(cur, new_phase)
         new_phase.update(extra)
         phases[phase] = new_phase
         # progress 字段批量更新

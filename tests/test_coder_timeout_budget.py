@@ -16,6 +16,7 @@ import pytest
 
 from npc import agent as _agent
 from npc import auto_decide as _auto_decide
+from npc import config as _config
 from npc import events as _events
 from npc import pipeline as _pipeline
 from npc import state as _state
@@ -623,6 +624,333 @@ class TestRecordTimeoutClosesAttemptDuration:
         bc_payload = _read_emit(capsys)
         assert bc_payload["ok"] is True
         assert bc_payload["cumulative_ms"] == 42
+
+
+class TestTimeoutRetryMetadataSurvivesReenter:
+    """round-2 fix（F1）真实回归：``timeout_retries``/``timeout_last_ts`` 必须
+    跨 ``_do_phase_enter`` 重入存活，不被"回到 3a 重派"清空。
+
+    修复前，``_do_phase_enter`` 重建 ``phases[phase]`` 时只滚存
+    duration/attempt，完全丢弃 timeout 元数据——下一次 ``timeout-budget`` 查询
+    读到 retries=0，5 次超时耗尽机制永远无法收敛。这里驱动真实
+    ``_do_phase_enter`` / ``agent.record_timeout`` 代码路径（不 mock），模拟
+    implement 3a "超时 → record-timeout → 回到 3a 重派" 的完整控制流。
+    """
+
+    def test_two_timeouts_then_success_retries_not_reset(
+        self, env_setup, capsys, make_args, monkeypatch
+    ):
+        """连续两次超时（各自重派）后第三次成功：timeout_retries 必须停留在 2，
+        不被中间的两次 ``_do_phase_enter`` 重派清零。"""
+        _bootstrap(env_setup, capsys, make_args, "cid-retry-survive")
+
+        t0 = 1_700_000_000_000
+        times = iter([t0, t0 + 10, t0 + 10, t0 + 20, t0 + 20, t0 + 30])
+        monkeypatch.setattr(_io, "now_ms", lambda: next(times))
+
+        # attempt#1 → 超时（retries=1）
+        _pipeline._do_phase_enter(env_setup, 1, "implement")
+        capsys.readouterr()
+        _agent.record_timeout(
+            _mk(env_setup, make_args, seq=1, phase="implement", base=None, mult=None, max_sec=None)
+        )
+        rt1 = _read_emit(capsys)
+        assert rt1["retries"] == 1
+
+        # 回到 3a 重派：attempt#2 —— timeout_retries 必须在重入后仍为 1
+        _pipeline._do_phase_enter(env_setup, 1, "implement")
+        s = json.loads(env_setup.state_json.read_text())
+        ph = s["progress"][0]["phases"]["implement"]
+        assert ph.get("timeout_retries") == 1, (
+            "_do_phase_enter 重入后 timeout_retries 不得被清零（F1 root cause）"
+        )
+        capsys.readouterr()
+
+        # attempt#2 → 再次超时（retries 必须累积到 2，不是重新从 0 开始变成 1）
+        _agent.record_timeout(
+            _mk(env_setup, make_args, seq=1, phase="implement", base=None, mult=None, max_sec=None)
+        )
+        rt2 = _read_emit(capsys)
+        assert rt2["retries"] == 2, "第二次超时后 retries 必须累积为 2，不得因重派被重置"
+
+        # 回到 3a 重派：attempt#3 —— 元数据依旧保留
+        _pipeline._do_phase_enter(env_setup, 1, "implement")
+        s = json.loads(env_setup.state_json.read_text())
+        ph = s["progress"][0]["phases"]["implement"]
+        assert ph.get("timeout_retries") == 2
+
+        # attempt#3 成功收尾
+        _pipeline._do_phase_exit(env_setup, 1, "implement", status="done")
+        s = json.loads(env_setup.state_json.read_text())
+        ph = s["progress"][0]["phases"]["implement"]
+        assert ph["status"] == "done"
+
+        # 后续 timeout-budget 查询仍应看到 retries=2（未被成功收尾清空）
+        _agent.timeout_budget(
+            _mk(env_setup, make_args, seq=1, phase="implement", base=None, mult=None, max_sec=None)
+        )
+        budget = _read_emit(capsys)
+        assert budget["retries"] == 2
+
+    def test_five_timeouts_across_reenters_reach_exhausted(
+        self, env_setup, capsys, make_args, monkeypatch
+    ):
+        """implement 3a 完整链路：5 次"超时 → record-timeout → 重派"后必须
+        exhausted=True。修复前每次重派都会把 timeout_retries 归零，
+        5 次循环永远只在 retries=1 打转，5 次超时耗尽机制无法收敛。"""
+        _bootstrap(env_setup, capsys, make_args, "cid-retry-exhaust")
+
+        t0 = 1_700_000_000_000
+        # 每轮：enter（1 次 now_ms 调用） + record-timeout 关闭（1 次 now_ms 调用）
+        times = iter(t0 + 10 * i for i in range(20))
+        monkeypatch.setattr(_io, "now_ms", lambda: next(times))
+
+        last_payload = None
+        for i in range(1, 6):
+            _pipeline._do_phase_enter(env_setup, 1, "implement")
+            capsys.readouterr()
+            _agent.record_timeout(
+                _mk(env_setup, make_args, seq=1, phase="implement", base=None, mult=None, max_sec=None)
+            )
+            last_payload = _read_emit(capsys)
+            assert last_payload["retries"] == i, (
+                f"第 {i} 轮重派后超时，retries 必须为 {i}（不得因重派归零）"
+            )
+
+        assert last_payload["exhausted"] is True, (
+            "连续 5 次跨重派超时后必须 exhausted=True，5 次阈值机制必须能收敛"
+        )
+
+        _agent.timeout_budget(
+            _mk(env_setup, make_args, seq=1, phase="implement", base=None, mult=None, max_sec=None)
+        )
+        budget = _read_emit(capsys)
+        assert budget["retries"] == 5
+        assert budget["exhausted"] is True
+
+
+class TestFixInnerLoopConsecutiveTimeoutDurationAccounting:
+    """round-2 fix（F2）真实回归：fix 内层循环连续多次超时（不重新 phase-enter），
+    每段真实耗时必须恰好计入一次——不遗漏、不重复。
+
+    模拟 spine-run.md 475-488 的真实控制流：``npc fix run`` 只在外层 N 递增时
+    调一次 ``_do_phase_enter``；内层循环超时后直接 ``continue``，不重新
+    phase-enter，仅在同一份 phase_dict 上反复调用 ``agent.record_timeout``。
+    """
+
+    def test_three_consecutive_timeouts_each_segment_counted_once(
+        self, env_setup, capsys, make_args, monkeypatch
+    ):
+        _bootstrap(env_setup, capsys, make_args, "cid-fix-consecutive")
+
+        t0 = 1_700_000_000_000
+        # enter@t0；超时#1@t0+100（段1=100）；超时#2@t0+250（段2=150）；
+        # 超时#3@t0+400（段3=150）——全部不重新 phase-enter。
+        times = iter([t0, t0 + 100, t0 + 250, t0 + 400])
+        monkeypatch.setattr(_io, "now_ms", lambda: next(times))
+
+        _pipeline._do_phase_enter(env_setup, 1, "fix-r1")
+        capsys.readouterr()
+
+        _agent.record_timeout(
+            _mk(env_setup, make_args, seq=1, phase="fix-r1", base=None, mult=None, max_sec=None)
+        )
+        capsys.readouterr()
+        s = json.loads(env_setup.state_json.read_text())
+        ph = s["progress"][0]["phases"]["fix-r1"]
+        assert ph["duration_ms"] == 100
+        assert ph.get("prior_attempts_duration_ms", 0) == 0
+
+        _agent.record_timeout(
+            _mk(env_setup, make_args, seq=1, phase="fix-r1", base=None, mult=None, max_sec=None)
+        )
+        capsys.readouterr()
+        s = json.loads(env_setup.state_json.read_text())
+        ph = s["progress"][0]["phases"]["fix-r1"]
+        assert ph["duration_ms"] == 150, "第二段（未重新 enter）必须以上次关闭点为起点单独计时"
+        assert ph["prior_attempts_duration_ms"] == 100, "第一段的 100ms 必须滚存，不得丢失"
+
+        _agent.record_timeout(
+            _mk(env_setup, make_args, seq=1, phase="fix-r1", base=None, mult=None, max_sec=None)
+        )
+        rt3 = _read_emit(capsys)
+        assert rt3["retries"] == 3
+        s = json.loads(env_setup.state_json.read_text())
+        ph = s["progress"][0]["phases"]["fix-r1"]
+        assert ph["duration_ms"] == 150
+        assert ph["prior_attempts_duration_ms"] == 250, "前两段（100+150）必须都滚存，不重不漏"
+
+        # 累计墙钟预算必须看到三段总和（100+150+150=400），一次不丢、不重复计入
+        _events.budget_check(
+            _mk(env_setup, make_args, seq=1, phase="review-r1")
+        )
+        bc = _read_emit(capsys)
+        assert bc["cumulative_ms"] == 400
+
+    def test_consecutive_timeouts_then_success_total_duration_correct(
+        self, env_setup, capsys, make_args, monkeypatch
+    ):
+        """内层循环连续 2 次超时后第 3 次真实 spawn 成功：``record_fix`` 走
+        ``_ensure_phase_in_progress`` 重开该 phase，最终 done 的 duration_ms
+        必须只覆盖"成功那一段"，此前两段超时时长滚存进
+        prior_attempts_duration_ms，总和不丢不重。"""
+        _bootstrap(env_setup, capsys, make_args, "cid-fix-success-after-timeouts")
+
+        t0 = 1_700_000_000_000
+        # enter@t0；超时#1@t0+100（段1=100）；超时#2@t0+250（段2=150）；
+        # _ensure_phase_in_progress 重开也会取一次 now_ms（fallback_ms，@t0+250，
+        # 与上次关闭同一时刻——respawn 紧随其后发起）；成功收尾@t0+400（段3=150）。
+        times = iter([t0, t0 + 100, t0 + 250, t0 + 250, t0 + 400])
+        monkeypatch.setattr(_io, "now_ms", lambda: next(times))
+
+        _pipeline._do_phase_enter(env_setup, 1, "fix-r1")
+        capsys.readouterr()
+        _agent.record_timeout(
+            _mk(env_setup, make_args, seq=1, phase="fix-r1", base=None, mult=None, max_sec=None)
+        )
+        capsys.readouterr()
+        _agent.record_timeout(
+            _mk(env_setup, make_args, seq=1, phase="fix-r1", base=None, mult=None, max_sec=None)
+        )
+        capsys.readouterr()
+
+        s = json.loads(env_setup.state_json.read_text())
+        ph = s["progress"][0]["phases"]["fix-r1"]
+        assert ph["status"] == "failed"
+        assert ph["prior_attempts_duration_ms"] == 100
+        assert ph["duration_ms"] == 150
+
+        # 第三次真实 spawn 成功：record_fix 内部先 _ensure_phase_in_progress 重开
+        reopened = _pipeline._ensure_phase_in_progress(env_setup, 1, "fix-r1")
+        assert reopened is True
+        s = json.loads(env_setup.state_json.read_text())
+        ph = s["progress"][0]["phases"]["fix-r1"]
+        assert ph["status"] == "in-progress"
+        assert ph["prior_attempts_duration_ms"] == 250, (
+            "重开时必须把已关闭的两段总和（100+150=250）都滚存，不丢失第二段"
+        )
+        assert ph.get("timeout_retries") == 2, "重开同样不得清空 timeout_retries（F1 同一契约）"
+
+        _pipeline._do_phase_exit(env_setup, 1, "fix-r1", status="done")
+        s = json.loads(env_setup.state_json.read_text())
+        ph = s["progress"][0]["phases"]["fix-r1"]
+        assert ph["duration_ms"] == 150
+        assert ph["prior_attempts_duration_ms"] == 250
+
+        # 三段总时长 100+150+150=400，一次不丢、不重复计入
+        _events.budget_check(
+            _mk(env_setup, make_args, seq=1, phase="review-r2")
+        )
+        bc = _read_emit(capsys)
+        assert bc["cumulative_ms"] == 400
+
+
+class TestRecordTimeoutSettlementObservation:
+    """round-2 fix（F3）真实回归：record-timeout 产生的失败终态必须经过与
+    ``_do_phase_exit`` 相同的强制结算观测路径，不得绕过。
+
+    真实驱动"最后一次 timeout 跨线且 exhausted，之后无下一次 budget-check"的
+    场景：exhausted 收敛后编排直接转 auto-decide，不再有任何 budget-check
+    调用点——若 record-timeout 不主动触发结算观测，这条超时路径上的预算跨线
+    将永远不可观察。这里断言结算事件恰好触发一次。
+    """
+
+    def test_first_close_over_budget_triggers_settlement_exceeded(
+        self, env_setup, capsys, make_args, monkeypatch
+    ):
+        _bootstrap(env_setup, capsys, make_args, "cid-settlement-first")
+        calls = []
+        monkeypatch.setattr(
+            _pipeline._telemetry, "emit_budget_exceeded", lambda **kw: calls.append(kw)
+        )
+        monkeypatch.setattr(
+            _pipeline,
+            "load_config",
+            lambda repo_root, **kw: _config.Config(
+                coder=_config.CoderConfig(wall_clock_budget_hours=1 / 3_600_000)
+            ),
+        )
+        t0 = 1_700_000_000_000
+        times = iter([t0, t0 + 5])
+        monkeypatch.setattr(_io, "now_ms", lambda: next(times))
+
+        _pipeline._do_phase_enter(env_setup, 1, "implement")
+        capsys.readouterr()
+        _agent.record_timeout(
+            _mk(env_setup, make_args, seq=1, phase="implement", base=None, mult=None, max_sec=None)
+        )
+        capsys.readouterr()
+
+        assert len(calls) == 1, (
+            "record-timeout 首次关闭 in-progress attempt 且跨预算线时，"
+            "必须恰好触发一次结算观测事件"
+        )
+        assert calls[0]["checkpoint"] == "phase-exit-settlement"
+
+    def test_chained_close_over_budget_triggers_settlement_exceeded_exactly_once(
+        self, env_setup, capsys, make_args, monkeypatch
+    ):
+        """F2 链式关闭（fix 内层连续超时，不重新 enter）同样必须触发结算观测——
+        这是耗尽收敛前"最后一次真正跨线"的唯一观测点，不得因为走的是链式关闭
+        分支而被绕过。"""
+        _bootstrap(env_setup, capsys, make_args, "cid-settlement-chained")
+        calls = []
+        monkeypatch.setattr(
+            _pipeline._telemetry, "emit_budget_exceeded", lambda **kw: calls.append(kw)
+        )
+        monkeypatch.setattr(
+            _pipeline,
+            "load_config",
+            lambda repo_root, **kw: _config.Config(
+                coder=_config.CoderConfig(wall_clock_budget_hours=1 / 3_600_000)
+            ),
+        )
+        t0 = 1_700_000_000_000
+        times = iter([t0, t0 + 1, t0 + 5])
+        monkeypatch.setattr(_io, "now_ms", lambda: next(times))
+
+        _pipeline._do_phase_enter(env_setup, 1, "fix-r1")
+        capsys.readouterr()
+        # 第一次关闭：耗时极短，尚不足以跨线（假设阈值恰为 1ms，这里仍可能已跨线，
+        # 但重点验证的是第二次链式关闭同样会再次评估结算，不被绕过）。
+        _agent.record_timeout(
+            _mk(env_setup, make_args, seq=1, phase="fix-r1", base=None, mult=None, max_sec=None)
+        )
+        capsys.readouterr()
+        calls.clear()  # 只关注链式关闭这一次是否仍会评估结算
+
+        _agent.record_timeout(
+            _mk(env_setup, make_args, seq=1, phase="fix-r1", base=None, mult=None, max_sec=None)
+        )
+        capsys.readouterr()
+
+        assert len(calls) == 1, (
+            "F2 链式关闭分支同样必须调用结算观测入口，不得因为不是"
+            "'in-progress → failed' 首次关闭而被绕过（F3 root cause）"
+        )
+        assert calls[0]["checkpoint"] == "phase-exit-settlement"
+
+    def test_record_timeout_settlement_failure_does_not_raise(
+        self, env_setup, capsys, make_args, monkeypatch
+    ):
+        """结算观测自身失败（如 config 损坏）不得向 record-timeout 调用方传播异常
+        ——与 ``_do_phase_exit`` 的纯观测边界（design D13）保持一致。"""
+        _bootstrap(env_setup, capsys, make_args, "cid-settlement-safe")
+        monkeypatch.setattr(
+            _pipeline,
+            "load_config",
+            lambda repo_root, **kw: (_ for _ in ()).throw(_config.ConfigError("boom")),
+        )
+
+        _pipeline._do_phase_enter(env_setup, 1, "implement")
+        capsys.readouterr()
+        # 不得抛出任何异常；record-timeout 自身的既有返回值不受影响。
+        _agent.record_timeout(
+            _mk(env_setup, make_args, seq=1, phase="implement", base=None, mult=None, max_sec=None)
+        )
+        payload = _read_emit(capsys)
+        assert payload["ok"] is True
+        assert payload["retries"] == 1
 
 
 class TestSpineRunErrorHandlingGuard:
