@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from . import _io, paths as _paths, state as _state, telemetry as _telemetry
+from .config import load_config
 
 
 def _phase_base_event_name(phase: str) -> str:
@@ -62,6 +63,141 @@ def append_event(per_change_file: Path, run_events_file: Path, event: dict) -> N
         f.write(line)
     with run_events_file.open("a", encoding="utf-8") as f:
         f.write(line)
+
+
+# ============================================================
+# 累计墙钟预算门禁（change change-wall-clock-budget，design D3/D9/D10）
+# ============================================================
+
+# 只覆盖 implement/review-rN/fix-rN/archive 四类范围内 phase（design D1）；
+# 复用 phase enter/exit 已有的同一份正则，天然把范围限定编码进类型系统。
+_IN_SCOPE_PHASE_RE = VALID_PHASE_RE
+
+
+class BudgetCheckDataError(Exception):
+    """应计且已结束 phase 的 duration_ms/prior_attempts_duration_ms 缺失/非法/为负——
+    与 ConfigError/state_not_found/seq_out_of_range 同属 fail-closed 校验覆盖的异常类，
+    未被单独 catch，正常向上传播、exit code 非 0，调用方（spine-run.md，D4/D9）据此
+    判定为查询失败。"""
+
+
+def _scoped_valid_phases(phases: dict) -> dict:
+    """按 D1 范围过滤 + 合法性校验 + 跨尝试合并求和（design D3/D10）。
+
+    返回值直接是"phase 名 -> 已合并贡献值"的字典（`{"duration_ms": <合并后的值>}`），
+    供 ``state.total_duration_ms`` 求和。范围外 phase 键静默丢弃，不报错（修复 F3）；
+    范围内已结束（``status`` in {"done", "failed"}）phase 的 ``duration_ms``/
+    ``prior_attempts_duration_ms`` 缺失/非法/为负时 fail-closed 抛
+    :class:`BudgetCheckDataError`，不得静默当 0（修复 F3）。
+    """
+    scoped = {k: v for k, v in phases.items() if _IN_SCOPE_PHASE_RE.match(k)}
+    coalesced: dict = {}
+    for k, v in scoped.items():
+        entry = v or {}
+        d = entry.get("duration_ms")
+        prior = entry.get("prior_attempts_duration_ms")
+        # 终态集合 MUST 唯一定义为 {"done", "failed"}；在途集合为其补集
+        # （非 done 且非 failed 的一切取值，含 status 缺失，round-4 spec-fix 修复 F3）。
+        status_done = entry.get("status") in ("done", "failed")
+        if prior is not None and (
+            isinstance(prior, bool) or not isinstance(prior, (int, float)) or prior < 0
+        ):
+            raise BudgetCheckDataError(
+                f"phase {k!r} 的 prior_attempts_duration_ms 非法：{prior!r}"
+            )
+        if d is None:
+            if status_done:
+                raise BudgetCheckDataError(
+                    f"phase {k!r} 已标记完成但缺少 duration_ms"
+                )
+            continue  # 未完成 phase 允许没有 duration_ms（正常在途状态）
+        if isinstance(d, bool) or not isinstance(d, (int, float)) or d < 0:
+            raise BudgetCheckDataError(
+                f"phase {k!r} 的 duration_ms 非法：{d!r}"
+            )
+        # 贡献值 = 本次尝试时长 + 此前全部已结束尝试滚存时长（design D10，修复 F1）
+        coalesced[k] = {"duration_ms": d + int(prior or 0)}
+    return coalesced
+
+
+def budget_check(args: argparse.Namespace) -> None:
+    """``npc phase budget-check --seq N --phase <name>``。
+
+    纯查询；不修改 state。累计口径 = progress[seq-1].phases 中范围内四类 phase
+    现存 duration_ms（+ prior_attempts_duration_ms）求和（先经 `_scoped_valid_phases`
+    过滤+校验，再复用 state.total_duration_ms 对已验证子集求和，design D2/D3/D10）。
+    --phase 仅用于携带"即将进入哪个 phase"这一上下文信息（写入 telemetry 事件），
+    不参与累计值计算本身。
+    """
+    try:
+        _validate_phase(args.phase)
+    except ValueError as e:
+        _io.emit_error("invalid_phase", str(e), exit_code=2)
+        return
+
+    try:
+        p = _paths.load_paths(args)
+    except _paths.PathsError as e:
+        _io.emit_error("env_missing", str(e), exit_code=3)
+        return
+
+    try:
+        state = _state.read_state(p.state_json)
+    except FileNotFoundError:
+        _io.emit_error("state_not_found", f"STATE_JSON 不存在：{p.state_json}", exit_code=3)
+        return
+
+    progress = state.get("progress") or []
+    if not (1 <= args.seq <= len(progress)):
+        _io.emit_error(
+            "seq_out_of_range",
+            f"seq={args.seq} 超出 progress 数组长度（total={len(progress)}）",
+            exit_code=1,
+        )
+        return
+    entry = progress[args.seq - 1]
+    phases = entry.get("phases") or {}
+
+    try:
+        scoped = _scoped_valid_phases(phases)
+        cfg = load_config(p.repo_root)
+    except Exception as e:  # noqa: BLE001 - fail-closed by design（见下）
+        # ConfigError 与 BudgetCheckDataError 均是"查询本身未能成功产出判定结果"，
+        # MUST NOT 被当作未超限而放行（design D9）。exit code 非 0，不产出任何
+        # {"ok": True, ...} 判定结果。
+        _io.emit_error("budget_check_failed", f"{type(e).__name__}: {e}", exit_code=1)
+        return
+
+    # 校验通过后，scoped 内全部贡献值均合法；total_duration_ms 返回 None 仅代表
+    # "范围内暂无任何已结束 phase"（如 implement 尚未开始时的首次查询），是合法初始态。
+    cumulative_ms = _state.total_duration_ms(scoped) or 0
+    budget_ms = int(cfg.coder.wall_clock_budget_hours * 3600 * 1000)
+    exceeded = cumulative_ms >= budget_ms
+    if exceeded:
+        _telemetry.emit_budget_exceeded(
+            proj_key=p.proj_key,
+            canonical_proj_key=p.canonical_proj_key,
+            run_ts=p.run_ts,
+            change_seq=args.seq,
+            change_id=entry["change_id"],
+            phase=args.phase,
+            cumulative_ms=cumulative_ms,
+            budget_ms=budget_ms,
+            budget_hours=cfg.coder.wall_clock_budget_hours,
+            checkpoint="phase-start-gate",
+        )
+    _io.emit(
+        {
+            "ok": True,
+            "seq": args.seq,
+            "change": entry["change_id"],
+            "phase": args.phase,
+            "cumulative_ms": cumulative_ms,
+            "budget_ms": budget_ms,
+            "budget_hours": cfg.coder.wall_clock_budget_hours,
+            "exceeded": exceeded,
+        }
+    )
 
 
 # ----------------------------- CLI handlers -----------------------------

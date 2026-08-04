@@ -159,75 +159,14 @@ def test_category_streaks_only_counts_latest_round_categories():
     assert out["validation"] == 1
 
 
-def test_recurred_categories_cross_round_hit():
-    # fix-r1 自报 error-handling，review-r1（M=1 ≥ N=1）再次 blocking → 复现
-    phases = {
-        "review-r0": _review(["error-handling"]),
-        "fix-r1": _fix("error-handling"),
-        "review-r1": _review(["error-handling"]),
-    }
-    out = _trend.recurred_categories(phases)
-    assert out == [
-        {"category": "error-handling", "claimed_at_round": 1, "recurred_at_round": 1}
-    ]
-    assert _trend.recurred_category_names(phases) == ["error-handling"]
-
-
-def test_recurred_categories_trigger_round_not_evidence():
-    # review-r0 是触发 fix-r1 自报的原因（M=0 < N=1），不算复现证据；
-    # 此后无 review-rM(M≥1) 再现 → 无复现判定
-    phases = {
-        "review-r0": _review(["error-handling"]),
-        "fix-r1": _fix("error-handling"),
-        "review-r1": _review(["validation"]),
-    }
-    assert _trend.recurred_categories(phases) == []
-
-
-def test_recurred_categories_no_recur_after_claim():
-    phases = {
-        "review-r0": _review(["error-handling"]),
-        "fix-r1": _fix("error-handling"),
-        # 无更晚 review 再现该 category
-    }
-    assert _trend.recurred_categories(phases) == []
-
-
-def test_recurred_categories_missing_self_report_no_verdict():
-    phases = {
-        "review-r0": _review(["error-handling"]),
-        "fix-r1": _fix("-"),  # 自报缺失
-        "review-r1": _review(["error-handling"]),
-    }
-    assert _trend.recurred_categories(phases) == []
-    phases["fix-r1"] = {}  # 完全无 categories_scanned key
-    assert _trend.recurred_categories(phases) == []
-
-
-def test_recurred_categories_min_recur_round():
-    # 多轮再现时取最小 M
-    phases = {
-        "review-r0": _review(["error-handling"]),
-        "fix-r1": _fix("error-handling"),
-        "review-r1": _review(["error-handling"]),
-        "fix-r2": _fix("error-handling"),
-        "review-r2": _review(["error-handling"]),
-    }
-    out = _trend.recurred_categories(phases)
-    # fix-r1 的最早复现是 review-r1；fix-r2 的最早复现是 review-r2
-    assert {
-        "category": "error-handling",
-        "claimed_at_round": 1,
-        "recurred_at_round": 1,
-    } in out
-    assert {
-        "category": "error-handling",
-        "claimed_at_round": 2,
-        "recurred_at_round": 2,
-    } in out
-
-
 def test_no_history_returns_empty_structures():
     assert _trend.category_streaks({}) == {}
-    assert _trend.recurred_categories({}) == []
-    assert _trend.recurred_category_names({}) == []
+
+
+def test_recurred_categories_functions_removed():
+    # change change-wall-clock-budget task 7.1：自报扫描声明的确定性复现检测已拆除
+    # （近 14 天触发 856 次，复发率过高证明该自报信号本身不可信）。
+    assert not hasattr(_trend, "recurred_categories")
+    assert not hasattr(_trend, "recurred_category_names")
+    assert not hasattr(_trend, "_fix_scanned_ordered")
+    assert not hasattr(_trend, "_parse_scanned_csv")

@@ -244,12 +244,14 @@ def test_aggregate_self_report_verdict_precedence():
 
 
 # ============================================================
-# change fix-prompt-exhaustive-sweep：unsubstantiated verdict
+# change change-wall-clock-budget task 11：unsubstantiated verdict 拆除
 # ============================================================
 
 
-def test_verify_categories_scanned_unsubstantiated_on_recurrence():
-    # fix-r1 自报 error-handling，review-r1 再次 blocking → 复现 → unsubstantiated
+def test_verify_categories_scanned_former_recurrence_shape_stays_ok_no_recurred_key():
+    # 此前"存在历史复现证据"形态（fix-r1 自报后 review-r1 再次 blocking）此前会强制
+    # unsubstantiated；拆除后不再现场重算复现，verdict 只落在 ok/warn/unverifiable
+    # 三态之一（自报覆盖了全部 seen category → ok），也不再含 recurred 键。
     entry = _base_entry(
         categories_seen=["error-handling"],
         phases={
@@ -259,25 +261,9 @@ def test_verify_categories_scanned_unsubstantiated_on_recurrence():
         },
     )
     out = _sr._verify_categories_scanned(entry)
-    assert out["verdict"] == "unsubstantiated"
-    assert out["recurred"] == [
-        {"category": "error-handling", "claimed_at_round": 1, "recurred_at_round": 1}
-    ]
-
-
-def test_verify_categories_scanned_unsubstantiated_beats_ok_coverage():
-    # 集合覆盖层面本应 ok（自报覆盖全部 seen），但存在复现 → unsubstantiated 优先
-    entry = _base_entry(
-        categories_seen=["error-handling"],
-        phases={
-            "review-r0": {"status": "done", "blocking": 1, "categories": ["error-handling"]},
-            "fix-r1": {"status": "done", "categories_scanned": "error-handling"},
-            "review-r1": {"status": "done", "blocking": 1, "categories": ["error-handling"]},
-        },
-    )
-    out = _sr._verify_categories_scanned(entry)
-    assert out["verdict"] == "unsubstantiated"
-    assert out["missing"] == []  # 集合覆盖度本身是完整的
+    assert out["verdict"] in ("ok", "warn", "unverifiable")
+    assert out["verdict"] != "unsubstantiated"
+    assert "recurred" not in out
 
 
 def test_verify_categories_scanned_no_recurrence_keeps_ok():
@@ -295,13 +281,21 @@ def test_verify_categories_scanned_no_recurrence_keeps_ok():
     assert "recurred" not in out
 
 
-def test_aggregate_self_report_verdict_unsubstantiated_highest():
-    assert _sr._aggregate_self_report_verdict(
-        [{"verdict": "warn"}], {"verdict": "unsubstantiated"}
-    ) == "unsubstantiated"
-    assert _sr._aggregate_self_report_verdict(
-        [{"verdict": "ok"}], {"verdict": "unsubstantiated"}
-    ) == "unsubstantiated"
+def test_aggregate_self_report_verdict_never_returns_unsubstantiated():
+    # 穷举 regressions/categories 的 verdict 组合，确认优先级退化为
+    # warn > unverifiable > ok，且任意输入下均不再产出 unsubstantiated。
+    for reg_verdict in ("ok", "warn", "unverifiable"):
+        for cat_verdict in ("ok", "warn", "unverifiable"):
+            result = _sr._aggregate_self_report_verdict(
+                [{"verdict": reg_verdict}], {"verdict": cat_verdict}
+            )
+            assert result != "unsubstantiated"
+            if "warn" in (reg_verdict, cat_verdict):
+                assert result == "warn"
+            elif "unverifiable" in (reg_verdict, cat_verdict):
+                assert result == "unverifiable"
+            else:
+                assert result == "ok"
 
 
 # ============================================================

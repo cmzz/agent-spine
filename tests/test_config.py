@@ -232,6 +232,53 @@ def test_category_streak_threshold_bool_rejected(tmp_path):
 
 
 # ============================================================
+# [coder].wall_clock_budget_hours（change change-wall-clock-budget task 1）
+# ============================================================
+
+
+def test_wall_clock_budget_hours_default_eight(tmp_path):
+    from npc.config import load_config
+    cfg = load_config(tmp_path)  # 无配置文件
+    assert cfg.coder.wall_clock_budget_hours == 8.0
+
+
+def test_wall_clock_budget_hours_explicit_int_parsed(tmp_path):
+    from npc.config import load_config
+    repo = _write_cfg(tmp_path, "[coder]\nwall_clock_budget_hours = 4\n")
+    cfg = load_config(repo)
+    assert cfg.coder.wall_clock_budget_hours == 4
+
+
+def test_wall_clock_budget_hours_zero_rejected(tmp_path):
+    from npc.config import load_config, ConfigError
+    repo = _write_cfg(tmp_path, "[coder]\nwall_clock_budget_hours = 0\n")
+    with pytest.raises(ConfigError, match="wall_clock_budget_hours"):
+        load_config(repo)
+
+
+def test_wall_clock_budget_hours_negative_rejected(tmp_path):
+    from npc.config import load_config, ConfigError
+    repo = _write_cfg(tmp_path, "[coder]\nwall_clock_budget_hours = -1\n")
+    with pytest.raises(ConfigError, match="wall_clock_budget_hours"):
+        load_config(repo)
+
+
+def test_wall_clock_budget_hours_string_rejected(tmp_path):
+    from npc.config import load_config, ConfigError
+    repo = _write_cfg(tmp_path, '[coder]\nwall_clock_budget_hours = "eight"\n')
+    with pytest.raises(ConfigError, match="wall_clock_budget_hours"):
+        load_config(repo)
+
+
+def test_wall_clock_budget_hours_bool_rejected(tmp_path):
+    # bool 是 int 子类，必须显式拒绝（true 会被误当 1）
+    from npc.config import load_config, ConfigError
+    repo = _write_cfg(tmp_path, "[coder]\nwall_clock_budget_hours = true\n")
+    with pytest.raises(ConfigError, match="wall_clock_budget_hours"):
+        load_config(repo)
+
+
+# ============================================================
 # [verify].rerun_tests 配置项（wire-verify-tests task 1.2）
 # ============================================================
 

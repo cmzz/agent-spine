@@ -237,11 +237,10 @@ def prompt_render(args: argparse.Namespace) -> None:
                     pass
                 break
 
-        # 连续计数 + 复现判定：从 entry["phases"] 现场重算（与 coder._render_prompt_file
-        # 共享同一份 trend.py 纯函数，design D2），MUST NOT 打开 round-*.review.json。
+        # 连续计数：从 entry["phases"] 现场重算（与 coder._render_prompt_file 共享同一份
+        # trend.py 纯函数，design D2），MUST NOT 打开 round-*.review.json。
         phases = entry.get("phases") or {}
         streaks = _trend.category_streaks(phases)
-        recurred = _trend.recurred_category_names(phases)
         threshold = load_config(p.repo_root).coder.category_streak_threshold
 
         text = templates.render_fixer(
@@ -255,7 +254,6 @@ def prompt_render(args: argparse.Namespace) -> None:
             blocking_trend=entry.get("blocking_trend") or [],
             eviction_md=eviction_md,
             category_streaks=streaks,
-            recurred_categories=recurred,
             category_streak_threshold=threshold,
         )
         meta_extra = {

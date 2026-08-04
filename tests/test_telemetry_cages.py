@@ -464,3 +464,65 @@ def test_verify_tests_rerun_no_data_when_no_phase_exit_events(isolate_telemetry:
     assert "verify-tests-rerun" in stats["no_data"], (
         "无 phase.exit 事件 → verify-tests-rerun 应在 no_data"
     )
+
+
+# ============================================================
+# change change-wall-clock-budget task 4.5/4c.8：四条预算相关笼子
+# ============================================================
+
+
+def _make_budget_exceeded_event(run_ts: str, ts: str, checkpoint: str = "phase-start-gate") -> dict:
+    return {
+        "kind": "phase.budget_exceeded",
+        "run_ts": run_ts,
+        "proj_key": "proj/demo",
+        "ts": ts,
+        "checkpoint": checkpoint,
+    }
+
+
+def _make_settlement_check_failed_event(run_ts: str, ts: str) -> dict:
+    return {
+        "kind": "phase.budget_settlement_check_failed",
+        "run_ts": run_ts,
+        "proj_key": "proj/demo",
+        "ts": ts,
+    }
+
+
+def test_budget_cages_independent_counting(isolate_telemetry: Path):
+    # budget-exhausted（auto_decide.decision, trigger=budget-exhausted）
+    _telemetry.emit_event(_make_auto_decide_event("budget-exhausted", "run-0", _recent_ts(1)))
+    _telemetry.emit_event(_make_auto_decide_event("budget-exhausted", "run-1", _recent_ts(1)))
+    # budget-check-failed（auto_decide.decision, trigger=budget-check-failed）
+    _telemetry.emit_event(_make_auto_decide_event("budget-check-failed", "run-2", _recent_ts(1)))
+    # wall-clock-budget-exceeded（phase.budget_exceeded，任意 checkpoint）
+    _telemetry.emit_event(_make_budget_exceeded_event("run-0", _recent_ts(1), "phase-start-gate"))
+    _telemetry.emit_event(_make_budget_exceeded_event("run-1", _recent_ts(1), "phase-exit-settlement"))
+    _telemetry.emit_event(_make_budget_exceeded_event("run-1", _recent_ts(1), "phase-exit-settlement"))
+    # budget-settlement-check-failed（phase.budget_settlement_check_failed）
+    _telemetry.emit_event(_make_settlement_check_failed_event("run-3", _recent_ts(1)))
+
+    all_evts = list(_telemetry.iter_events())
+    stats = _telemetry.cage_stats(all_evts, since_dt=None)
+
+    assert stats["cages"]["budget-exhausted"] == 2
+    assert stats["cages"]["budget-check-failed"] == 1
+    assert stats["cages"]["wall-clock-budget-exceeded"] == 3
+    assert stats["cages"]["budget-settlement-check-failed"] == 1
+
+
+def test_budget_cages_zero_triggered_when_no_events(isolate_telemetry: Path):
+    # 仅有一条无关的 auto_decide.decision 事件，四条预算笼子均应为已接线但 0 触发
+    _telemetry.emit_event(_make_auto_decide_event("stale", "run-0", _recent_ts(1)))
+
+    all_evts = list(_telemetry.iter_events())
+    stats = _telemetry.cage_stats(all_evts, since_dt=None)
+
+    assert stats["cages"]["budget-exhausted"] == 0
+    assert stats["cages"]["budget-check-failed"] == 0
+    assert "budget-exhausted" in stats["untriggered"]
+    assert "budget-check-failed" in stats["untriggered"]
+    # wall-clock-budget-exceeded / budget-settlement-check-failed 事件种类从未出现 → no_data
+    assert "wall-clock-budget-exceeded" in stats["no_data"]
+    assert "budget-settlement-check-failed" in stats["no_data"]

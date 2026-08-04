@@ -680,3 +680,59 @@ def test_cli_emit_canonical_proj_key_from_run_json(
     assert rec["proj_key"] == worktree_key
     assert rec["canonical_proj_key"] == canonical_key
     assert rec["canonical_proj_key"] != rec["proj_key"]
+
+
+# ============================================================
+# change change-wall-clock-budget task 4.1/4c.1：emit_budget_exceeded /
+# emit_budget_settlement_check_failed 字段契约
+# ============================================================
+
+
+def test_emit_budget_exceeded_produces_all_contract_fields(isolate_telemetry: Path):
+    _telemetry.emit_budget_exceeded(
+        proj_key="proj/demo",
+        canonical_proj_key="proj/demo",
+        run_ts="run-1",
+        change_seq=1,
+        change_id="add-foo",
+        phase="review-r0",
+        cumulative_ms=1000,
+        budget_ms=28800000,
+        budget_hours=8.0,
+        checkpoint="phase-start-gate",
+    )
+    events = list(_telemetry.iter_events())
+    assert len(events) == 1
+    ev = events[0]
+    assert ev["kind"] == "phase.budget_exceeded"
+    for field in _telemetry.EMIT_FIELD_CONTRACT["phase.budget_exceeded"]:
+        assert field in ev, f"缺字段：{field}"
+    assert ev["checkpoint"] == "phase-start-gate"
+
+
+def test_emit_budget_settlement_check_failed_produces_all_contract_fields(
+    isolate_telemetry: Path,
+):
+    _telemetry.emit_budget_settlement_check_failed(
+        proj_key="proj/demo",
+        canonical_proj_key="proj/demo",
+        run_ts="run-1",
+        change_seq=1,
+        change_id="add-foo",
+        phase="archive",
+        error="ConfigError",
+    )
+    events = list(_telemetry.iter_events())
+    assert len(events) == 1
+    ev = events[0]
+    assert ev["kind"] == "phase.budget_settlement_check_failed"
+    for field in _telemetry.EMIT_FIELD_CONTRACT["phase.budget_settlement_check_failed"]:
+        assert field in ev, f"缺字段：{field}"
+    assert ev["error"] == "ConfigError"
+
+
+def test_category_recurrence_kind_removed_from_contract():
+    # change change-wall-clock-budget task 10.1：EMIT_FIELD_CONTRACT 不再含
+    # category_recurrence_after_sweep_claim 键。
+    assert "category_recurrence_after_sweep_claim" not in _telemetry.EMIT_FIELD_CONTRACT
+    assert not hasattr(_telemetry, "emit_category_recurrence")

@@ -126,6 +126,10 @@ class CoderConfig:
     # 同一 category 连续出现（逐轮不中断）达此阈值时，fix prompt 该 category 段落
     # 升级为强制穷举落点清单（change fix-prompt-exhaustive-sweep）。默认 2，整数 ≥1。
     category_streak_threshold: int = 2
+    # per-change 累计墙钟预算（小时）。默认 8.0；MUST 为正数（change
+    # change-wall-clock-budget，D1）。只通过 [coder] 节 TOML 配置，MUST NOT 提供
+    # CLI 覆盖。
+    wall_clock_budget_hours: float = 8.0
 
     @property
     def effective_backend(self) -> str:
@@ -192,6 +196,15 @@ class CoderConfig:
                     f"未知 coder phase dispatch：[coder.dispatch.phase].{ph}={dp!r}"
                     f"（仅支持 {'/'.join(SUPPORTED_DISPATCH_VALUES)}）"
                 )
+        if (
+            not isinstance(self.wall_clock_budget_hours, (int, float))
+            or isinstance(self.wall_clock_budget_hours, bool)
+            or self.wall_clock_budget_hours <= 0
+        ):
+            raise ConfigError(
+                f"[coder].wall_clock_budget_hours 必须是正数，得到："
+                f"{self.wall_clock_budget_hours!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -452,6 +465,12 @@ def _build(data: dict, source: str) -> Config:
     ):
         raise ConfigError(f"[coder].category_streak_threshold 必须是整数（{source}）")
 
+    wall_clock_budget_hours_raw = coder_raw.get("wall_clock_budget_hours", 8.0)
+    if not isinstance(wall_clock_budget_hours_raw, (int, float)) or isinstance(
+        wall_clock_budget_hours_raw, bool
+    ):
+        raise ConfigError(f"[coder].wall_clock_budget_hours 必须是数值（{source}）")
+
     verify_raw = data.get("verify") or {}
     if not isinstance(verify_raw, dict):
         raise ConfigError(f"[verify] 节必须是 table（{source}）")
@@ -544,6 +563,7 @@ def _build(data: dict, source: str) -> Config:
             dispatch=coder_dispatch,
             phase_dispatches=phase_dispatches,
             category_streak_threshold=category_streak_threshold_raw,
+            wall_clock_budget_hours=wall_clock_budget_hours_raw,
         ),
         verify=VerifyConfig(
             test=_opt_str(verify_raw.get("test"), "verify.test", source),

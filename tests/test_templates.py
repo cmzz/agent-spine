@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from npc import templates
 
 
@@ -143,11 +145,9 @@ def _fixer(**kw):
 
 
 def test_render_fixer_no_escalation_byte_equivalent_to_baseline():
-    # 未传升级参数 vs 传空升级参数（未达阈值、无复现）→ 与基线逐字等价
+    # 未传升级参数 vs 传空升级参数（未达阈值）→ 与基线逐字等价
     baseline = _fixer()
-    with_empty = _fixer(
-        category_streaks={}, recurred_categories=[], category_streak_threshold=2
-    )
+    with_empty = _fixer(category_streaks={}, category_streak_threshold=2)
     assert baseline == with_empty
     assert "连续复现升级" not in baseline
 
@@ -155,16 +155,16 @@ def test_render_fixer_no_escalation_byte_equivalent_to_baseline():
 def test_render_fixer_below_threshold_no_escalation():
     text = _fixer(
         category_streaks={"error-handling": 1},
-        recurred_categories=[],
         category_streak_threshold=2,
     )
     assert "连续复现升级" not in text
 
 
 def test_render_fixer_streak_at_threshold_triggers_exhaustive():
+    # change change-wall-clock-budget task 8.5：某 category 仅达到 streak 阈值
+    # （不涉及复现概念）时仍正确触发强制穷举格式（既有行为回归防护）。
     text = _fixer(
         category_streaks={"error-handling": 2},
-        recurred_categories=[],
         category_streak_threshold=2,
     )
     assert "连续复现升级" in text
@@ -174,24 +174,24 @@ def test_render_fixer_streak_at_threshold_triggers_exhaustive():
     assert "连续 2 轮" in text
 
 
-def test_render_fixer_recurred_below_threshold_still_escalates():
-    # unsubstantiated（复现）即使 streak 未达阈值仍强制穷举
-    text = _fixer(
-        category_streaks={"error-handling": 1},
-        recurred_categories=["error-handling"],
-        category_streak_threshold=2,
-    )
-    assert "连续复现升级" in text
-    assert "复现/未被证实" in text
+def test_render_fixer_recurred_categories_kwarg_removed():
+    # change change-wall-clock-budget task 8.3：render_fixer 不再接受
+    # recurred_categories 形参（签名回归防护，验证已移除而非仅置空）。
+    with pytest.raises(TypeError):
+        _fixer(
+            category_streaks={"error-handling": 1},
+            recurred_categories=["error-handling"],
+            category_streak_threshold=2,
+        )
 
 
-def test_render_fixer_escalation_uses_recurrence_not_refutation_wording():
-    # design D7：文案用"复现/未被证实"，不用"证伪/为假"
+def test_render_fixer_escalation_no_recurrence_wording():
+    # 拆除复现检测后，升级文案不再出现"复现/未被证实"/"证伪"/"为假"字样。
     text = _fixer(
         category_streaks={"error-handling": 3},
-        recurred_categories=["error-handling"],
         category_streak_threshold=2,
     )
+    assert "复现/未被证实" not in text
     assert "证伪" not in text
     assert "为假" not in text
 

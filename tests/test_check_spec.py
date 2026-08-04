@@ -566,14 +566,33 @@ def test_script_does_not_emit_telemetry():
 
 
 def test_spine_run_md_not_modified_by_this_change():
-    proc = subprocess.run(
-        ["git", "diff", "--name-only", "HEAD"],
+    # 与上方 test_does_not_touch_src_npc（历史遗留命名，见文件内相邻用例）同款
+    # 修复：原实现用 `git diff --name-only HEAD`（当前工作区未提交 diff），这只在
+    # repo-spec-lint 那次 PR 分支上有意义——任何后续、与 check_spec.py 无关但确实
+    # 需要改 spine-run.md 的 change（如 change-wall-clock-budget，design D4）一旦
+    # 有未提交改动就会误报。改为与相邻用例一致的模式：定位 check_spec.py 的历史
+    # introducing commit，只断言**那次提交**未触碰 spine-run.md，不再依赖当前工作区
+    # 的未提交状态（该断言与本次改动的当前工作区完全无关）。
+    log_proc = subprocess.run(
+        ["git", "log", "--format=%H", "--follow", "--", "scripts/check_spec.py"],
         capture_output=True,
         text=True,
         check=False,
         cwd=REPO_ROOT,
     )
-    changed = proc.stdout.splitlines()
+    commits = [c for c in log_proc.stdout.splitlines() if c.strip()]
+    if not commits:
+        pytest.skip("scripts/check_spec.py 尚未提交（开发中快照），跳过历史 commit 校验")
+    introducing_commit = commits[-1]
+
+    show_proc = subprocess.run(
+        ["git", "show", "--name-only", "--format=", introducing_commit],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=REPO_ROOT,
+    )
+    changed = [p for p in show_proc.stdout.splitlines() if p.strip()]
     assert "plugins/agent-spine/commands/spine-run.md" not in changed
 
 

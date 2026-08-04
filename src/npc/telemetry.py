@@ -131,12 +131,18 @@ EMIT_FIELD_CONTRACT: dict[str, frozenset[str]] = {
         "blocking_categories", "engine", "retry_count", "outcome_reason",
         "tokens", "pointer", "gate_failed", "gate_skipped", "gate_rule_hits",
     }),
-    # pipeline.py：review phase-exit「重算前后差集」检测到某 category 在被 fixer 自报
-    # 扫过之后又复现为 blocking 时，逐条即时发出（change fix-prompt-exhaustive-sweep）。
-    # 这是复现信号（不是证伪证明，见 design D7）；MUST NOT 落盘为任何持久化 state 字段。
-    "category_recurrence_after_sweep_claim": frozenset({
+    # events.py::budget_check() / pipeline.py 结算观测：累计墙钟预算超限时 emit
+    # （change change-wall-clock-budget，design D3/D6/D11）。checkpoint 区分该条
+    # 记录来自门禁拦截（phase-start-gate）还是纯观测的结算检查（phase-exit-settlement）。
+    "phase.budget_exceeded": frozenset({
         "proj_key", "canonical_proj_key", "run_ts", "change_seq", "change_id",
-        "category", "claimed_at_round", "recurred_at_round",
+        "phase", "cumulative_ms", "budget_ms", "budget_hours", "checkpoint",
+    }),
+    # pipeline.py：结算观测自身失败（如 state 不可读、预算配置非法）时 best-effort
+    # 留痕（change change-wall-clock-budget，design D13）。
+    "phase.budget_settlement_check_failed": frozenset({
+        "proj_key", "canonical_proj_key", "run_ts", "change_seq", "change_id",
+        "phase", "error",
     }),
 }
 
@@ -553,6 +559,11 @@ _CAGE_DEFS: list[dict] = [
     {"name": "summary-missing",       "kind": "auto_decide.decision", "trigger": "summary-missing",          "has_data": True},
     {"name": "commit-not-found",      "kind": "auto_decide.decision", "trigger": "commit-not-found",         "has_data": True},
     {"name": "archive-failed",        "kind": "auto_decide.decision", "trigger": "archive-failed",           "has_data": True},
+    # 累计墙钟预算相关笼子（change change-wall-clock-budget，design D6/D13）
+    {"name": "budget-exhausted",              "kind": "auto_decide.decision", "trigger": "budget-exhausted",       "has_data": True},
+    {"name": "wall-clock-budget-exceeded",    "kind": "phase.budget_exceeded", "trigger": None,                    "has_data": True},
+    {"name": "budget-check-failed",           "kind": "auto_decide.decision", "trigger": "budget-check-failed",    "has_data": True},
+    {"name": "budget-settlement-check-failed","kind": "phase.budget_settlement_check_failed", "trigger": None,     "has_data": True},
     # verify-tests-rerun：映射到 phase.exit + outcome_reason=="rerun-tests-failed"（已接线）
     # pipeline._do_phase_exit 在 implement / fix-rN 阶段 tests rerun 失败时会 emit 此事件
     # retained=True 理由：守"coder 声称 tests pass、rerun 打脸"的真实故障类；成本≈0（仅在真失败时 fire）；
@@ -1150,27 +1161,28 @@ def emit_agent_spawn(
     emit_event(record)
 
 
-def emit_category_recurrence(
+def emit_budget_exceeded(
     *,
     proj_key: str,
     canonical_proj_key: str | None = None,
     run_ts: str | None,
     change_seq: int | None,
     change_id: str,
-    category: str,
-    claimed_at_round: int,
-    recurred_at_round: int,
+    phase: str,
+    cumulative_ms: int,
+    budget_ms: int,
+    budget_hours: float,
+    checkpoint: str,
 ) -> None:
-    """某 category 在被 fixer 自报扫过之后又复现为 blocking 时的埋点
-    （change fix-prompt-exhaustive-sweep，见 design D5/D7）。
+    """累计墙钟预算超限时的埋点（change change-wall-clock-budget，design D6/D11）。
 
-    仅在 review phase-exit「重算前后差集」新增复现条目时逐条调用；MUST NOT 落盘为
-    任何持久化 state 字段。携带声明轮（claimed_at_round）与复现轮（recurred_at_round）
-    两个可追溯轮次。这是复现信号（未被证实），不是对该轮自报的证伪证明。
+    ``checkpoint``：``"phase-start-gate"``（门禁拦截，见 events.py::budget_check）或
+    ``"phase-exit-settlement"``（纯观测结算检查，见 pipeline.py）——二者产生的记录
+    MUST 可区分，不得混为一谈。
     """
     emit_event(
         {
-            "kind": "category_recurrence_after_sweep_claim",
+            "kind": "phase.budget_exceeded",
             "proj_key": proj_key,
             "canonical_proj_key": canonical_proj_key
             if canonical_proj_key is not None
@@ -1178,9 +1190,41 @@ def emit_category_recurrence(
             "run_ts": run_ts,
             "change_seq": change_seq,
             "change_id": change_id,
-            "category": category,
-            "claimed_at_round": claimed_at_round,
-            "recurred_at_round": recurred_at_round,
+            "phase": phase,
+            "cumulative_ms": cumulative_ms,
+            "budget_ms": budget_ms,
+            "budget_hours": budget_hours,
+            "checkpoint": checkpoint,
+        }
+    )
+
+
+def emit_budget_settlement_check_failed(
+    *,
+    proj_key: str,
+    canonical_proj_key: str | None = None,
+    run_ts: str | None,
+    change_seq: int | None,
+    change_id: str,
+    phase: str,
+    error: str,
+) -> None:
+    """结算检查自身失败时的 best-effort 留痕（change change-wall-clock-budget，
+    design D13）。``error`` 取异常类名，不携带异常消息全文（对齐既有
+    ``merge_state_error`` 的 ``error`` 字段先例）。
+    """
+    emit_event(
+        {
+            "kind": "phase.budget_settlement_check_failed",
+            "proj_key": proj_key,
+            "canonical_proj_key": canonical_proj_key
+            if canonical_proj_key is not None
+            else proj_key,
+            "run_ts": run_ts,
+            "change_seq": change_seq,
+            "change_id": change_id,
+            "phase": phase,
+            "error": error,
         }
     )
 

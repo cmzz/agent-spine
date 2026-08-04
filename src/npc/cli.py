@@ -218,6 +218,15 @@ def _build_parser() -> argparse.ArgumentParser:
         handler=_make_handler("events", "phase_rotate"), _cmd_path="phase rotate"
     )
 
+    p_phase_budget = sub_phase.add_parser(
+        "budget-check", help="累计墙钟预算门禁查询（change change-wall-clock-budget）"
+    )
+    p_phase_budget.add_argument("--seq", type=int, required=True)
+    p_phase_budget.add_argument("--phase", required=True, help="即将进入的 phase 名")
+    p_phase_budget.set_defaults(
+        handler=_make_handler("events", "budget_check"), _cmd_path="phase budget-check"
+    )
+
     # ===== review =====
     p_review = sub.add_parser("review", help="Review JSON 解析与 trend")
     sub_review = p_review.add_subparsers(dest="review_cmd", required=True)

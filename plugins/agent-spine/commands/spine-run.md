@@ -238,6 +238,32 @@ npc state add-change $SEQ "$CID"
 
 ### 3a. Implement
 
+**累计墙钟预算门禁**（change change-wall-clock-budget，design D4，全部 6 处插入点之一）：implement 是首个 phase，`cumulative_ms` 恒为 0，此处检查主要是保持"每个 phase 边界都过一次门"的结构一致性：
+
+```bash
+BC=$(npc phase budget-check --seq $SEQ --phase implement)
+BC_EXIT=$?
+if [ $BC_EXIT -ne 0 ] \
+   || [ "$(printf '%s' "$BC" | jq -r '.ok // false')" != "true" ] \
+   || ! printf '%s' "$BC" | jq -e '.exceeded | type == "boolean"' >/dev/null 2>&1; then
+  if [ -n "$AUTO" ]; then
+    DEC=$(npc auto-decide --trigger budget-check-failed --seq $SEQ --apply)
+    ACTION=$(printf '%s' "$DEC" | jq -r '.action')
+  else
+    npc state set-progress --seq $SEQ --status needs-user-decision --reason "budget-check-query-failed-implement"
+  fi
+  { 跳过该 change 剩余 phase，进入下一个 change（不是整个 run abort，除非系统性检测触发）; continue; }
+elif [ "$(printf '%s' "$BC" | jq -r '.exceeded')" = "true" ]; then
+  if [ -n "$AUTO" ]; then
+    DEC=$(npc auto-decide --trigger budget-exhausted --seq $SEQ --apply)
+    ACTION=$(printf '%s' "$DEC" | jq -r '.action')
+  else
+    npc state set-progress --seq $SEQ --status needs-user-decision --reason "budget-exhausted-implement"
+  fi
+  { 跳过该 change 剩余 phase，进入下一个 change; continue; }
+fi
+```
+
 ```bash
 IMPL_FAILED=false   # 每个 SEQ 开始时重置；deferred=true record 失败时置 true，通知 3b 跳过 review
 IMPL=$(npc implement run --seq $SEQ)
@@ -328,6 +354,33 @@ if [ "$IMPL_FAILED" = "true" ]; then
   { 按已设定的 ACTION 继续（skip / abort / continue-retry）; }
 fi
 
+**累计墙钟预算门禁**（design D4，implement 刚完成，第一个有意义的检查点）：
+
+```bash
+BC=$(npc phase budget-check --seq $SEQ --phase review-r0)
+BC_EXIT=$?
+if [ $BC_EXIT -ne 0 ] \
+   || [ "$(printf '%s' "$BC" | jq -r '.ok // false')" != "true" ] \
+   || ! printf '%s' "$BC" | jq -e '.exceeded | type == "boolean"' >/dev/null 2>&1; then
+  if [ -n "$AUTO" ]; then
+    DEC=$(npc auto-decide --trigger budget-check-failed --seq $SEQ --apply)
+    ACTION=$(printf '%s' "$DEC" | jq -r '.action')
+  else
+    npc state set-progress --seq $SEQ --status needs-user-decision --reason "budget-check-query-failed-review-r0"
+  fi
+  { 跳过该 change 剩余 phase，进入下一个 change（不是整个 run abort，除非系统性检测触发）; continue; }
+elif [ "$(printf '%s' "$BC" | jq -r '.exceeded')" = "true" ]; then
+  if [ -n "$AUTO" ]; then
+    DEC=$(npc auto-decide --trigger budget-exhausted --seq $SEQ --apply)
+    ACTION=$(printf '%s' "$DEC" | jq -r '.action')
+  else
+    npc state set-progress --seq $SEQ --status needs-user-decision --reason "budget-exhausted-review-r0"
+  fi
+  { 跳过该 change 剩余 phase，进入下一个 change; continue; }
+fi
+```
+
+```bash
 R=$(npc review run --seq $SEQ --round 0)
 # 不变量 2：先检查 .ok，再读业务字段（review 自身失败时返回体无 blocking/stale）
 if [ "$(printf '%s' "$R" | jq -r '.ok')" != "true" ]; then
@@ -351,6 +404,31 @@ while [ "$(printf '%s' "$R" | jq -r '.blocking')" -gt 0 ] \
    && [ "$(printf '%s' "$R" | jq -r '.stale')" = "false" ] \
    && [ $N -lt $MAX_ROUNDS ]; do
   N=$((N+1))
+  # 累计墙钟预算门禁（design D4，长尾场景的主要拦截点之一：fix-rN 与 review-r(N-1)
+  # 反复交替正是墙钟失控的主要来源）：
+  BC=$(npc phase budget-check --seq $SEQ --phase fix-r$N)
+  BC_EXIT=$?
+  if [ $BC_EXIT -ne 0 ] \
+     || [ "$(printf '%s' "$BC" | jq -r '.ok // false')" != "true" ] \
+     || ! printf '%s' "$BC" | jq -e '.exceeded | type == "boolean"' >/dev/null 2>&1; then
+    if [ -n "$AUTO" ]; then
+      DEC=$(npc auto-decide --trigger budget-check-failed --seq $SEQ --apply)
+      ACTION=$(printf '%s' "$DEC" | jq -r '.action')
+    else
+      npc state set-progress --seq $SEQ --status needs-user-decision --reason "budget-check-query-failed-fix-r$N"
+    fi
+    FIX_EXHAUSTED=true
+    break
+  elif [ "$(printf '%s' "$BC" | jq -r '.exceeded')" = "true" ]; then
+    if [ -n "$AUTO" ]; then
+      DEC=$(npc auto-decide --trigger budget-exhausted --seq $SEQ --apply)
+      ACTION=$(printf '%s' "$DEC" | jq -r '.action')
+    else
+      npc state set-progress --seq $SEQ --status needs-user-decision --reason "budget-exhausted-fix-r$N"
+    fi
+    FIX_EXHAUSTED=true
+    break
+  fi
   # npc 内部 render fix prompt（注入上轮 blocking findings + 修复历史），按 deferred 分发：
   FIX=$(npc fix run --seq $SEQ --round $N)
   # 先检查 .ok（不变量 2）：deferred=false 时 npc 内部已 spawn→record，.ok 反映 record 结果；
@@ -436,6 +514,32 @@ while [ "$(printf '%s' "$R" | jq -r '.blocking')" -gt 0 ] \
     fi
   fi
 
+  # 累计墙钟预算门禁（design D4，round-1 spec-fix 新增，修复 F1）：fix-rN 刚跑完，
+  # 若预算在 fix-rN 执行期间被跨过，此处拦下紧随的 review-rN，不再无条件放行。
+  BC=$(npc phase budget-check --seq $SEQ --phase review-r$N)
+  BC_EXIT=$?
+  if [ $BC_EXIT -ne 0 ] \
+     || [ "$(printf '%s' "$BC" | jq -r '.ok // false')" != "true" ] \
+     || ! printf '%s' "$BC" | jq -e '.exceeded | type == "boolean"' >/dev/null 2>&1; then
+    if [ -n "$AUTO" ]; then
+      DEC=$(npc auto-decide --trigger budget-check-failed --seq $SEQ --apply)
+      ACTION=$(printf '%s' "$DEC" | jq -r '.action')
+    else
+      npc state set-progress --seq $SEQ --status needs-user-decision --reason "budget-check-query-failed-review-r$N"
+    fi
+    FIX_EXHAUSTED=true
+    break
+  elif [ "$(printf '%s' "$BC" | jq -r '.exceeded')" = "true" ]; then
+    if [ -n "$AUTO" ]; then
+      DEC=$(npc auto-decide --trigger budget-exhausted --seq $SEQ --apply)
+      ACTION=$(printf '%s' "$DEC" | jq -r '.action')
+    else
+      npc state set-progress --seq $SEQ --status needs-user-decision --reason "budget-exhausted-review-r$N"
+    fi
+    FIX_EXHAUSTED=true
+    break
+  fi
+
   R=$(npc review run --seq $SEQ --round $N)
   # 循环内每次 review run 后同样先检查 .ok（守护不变量 2）
   if [ "$(printf '%s' "$R" | jq -r '.ok')" != "true" ]; then
@@ -457,6 +561,32 @@ fi  # end: if R.ok=true (round0 guard)
   - `stale == true` 或越上限 → 卡死，进 3d 决策点。
 
 ### 3c. Archive
+
+**累计墙钟预算门禁**（design D4，review-fix 循环刚判定 blocking==0，archive 前最后一道门）：
+
+```bash
+BC=$(npc phase budget-check --seq $SEQ --phase archive)
+BC_EXIT=$?
+if [ $BC_EXIT -ne 0 ] \
+   || [ "$(printf '%s' "$BC" | jq -r '.ok // false')" != "true" ] \
+   || ! printf '%s' "$BC" | jq -e '.exceeded | type == "boolean"' >/dev/null 2>&1; then
+  if [ -n "$AUTO" ]; then
+    DEC=$(npc auto-decide --trigger budget-check-failed --seq $SEQ --apply)
+    ACTION=$(printf '%s' "$DEC" | jq -r '.action')
+  else
+    npc state set-progress --seq $SEQ --status needs-user-decision --reason "budget-check-query-failed-archive"
+  fi
+  { 跳过该 change 剩余 phase，进入下一个 change（不是整个 run abort，除非系统性检测触发）; continue; }
+elif [ "$(printf '%s' "$BC" | jq -r '.exceeded')" = "true" ]; then
+  if [ -n "$AUTO" ]; then
+    DEC=$(npc auto-decide --trigger budget-exhausted --seq $SEQ --apply)
+    ACTION=$(printf '%s' "$DEC" | jq -r '.action')
+  else
+    npc state set-progress --seq $SEQ --status needs-user-decision --reason "budget-exhausted-archive"
+  fi
+  { 跳过该 change 剩余 phase，进入下一个 change; continue; }
+fi
+```
 
 ```bash
 ARCH=$(npc archive run --seq $SEQ)
@@ -487,6 +617,10 @@ npc lessons record --seq $SEQ >/dev/null 2>&1 || true
 | 3b review 卡死（轮次越上限） | `max-rounds` |
 | 3c archive 失败 | `archive-failed` |
 | 3a/3b in-session coder 超时且预算耗尽 | `agent-timeout-exhausted` |
+| 累计墙钟预算超限（下一 phase 前） | `budget-exhausted` |
+| 累计墙钟预算门禁查询失败（下一 phase 前） | `budget-check-failed` |
+
+`budget-exhausted` 与 `budget-check-failed` 是**唯二**不遵循标准 3d 双档分叉（auto 走 `npc auto-decide`、交互走 `AskUserQuestion`）的触发场景（change change-wall-clock-budget，design D4/D7/D9）——交互档 MUST NOT 用 `AskUserQuestion` 询问是否续跑或是否忽略查询失败继续，两者均直接落 `needs-user-decision`（前者 D-3，后者 D9）。二者 reason 字符串前缀严格区分（`budget-exhausted-*` vs `budget-check-query-failed-*`），不得混用，以满足"查询失败不得误报为预算超限"。这两个触发的分支已在上方 6 处门禁插入点（3a/3b 段首/循环体顶部/循环体内 review 前/3c 段首/force-archive）就地处理，不经过下方的通用 `npc auto-decide --trigger <上表对应值>` 调用路径。
 
 ```bash
 DEC=$(npc auto-decide --trigger <上表对应值> --seq $SEQ --apply)
@@ -497,13 +631,35 @@ ACTION=$(printf '%s' "$DEC" | jq -r '.action')   # continue-retry | skip | force
 
 - **`continue-retry`**：回到对应阶段重试。
 - **`skip`**：已由 `--apply` 将当前 change 状态置为 `skipped-auto`，继续下一个 change。
-- **`force-archive`**：执行 `npc archive run --seq $SEQ`；若该命令失败（`.ok != true`），以 `--trigger archive-failed` 二次调用 `npc auto-decide`，此时 action 只在 `skip` 或 `abort` 中收敛（不再 force-archive，避免死循环）：
+- **`force-archive`**：先过累计墙钟预算门禁（design D4，round-1 spec-fix 新增，修复 F1：force-archive 是"启动一个尚未开始/尚未成功完成的 archive phase 尝试"，与 3c 段首同性质，同样需要门禁），门禁放行后再执行 `npc archive run --seq $SEQ`；若该命令失败（`.ok != true`），以 `--trigger archive-failed` 二次调用 `npc auto-decide`，此时 action 只在 `skip` 或 `abort` 中收敛（不再 force-archive，避免死循环）：
   ```bash
-  ARCH2=$(npc archive run --seq $SEQ)
-  if [ "$(printf '%s' "$ARCH2" | jq -r '.ok')" != "true" ]; then
-    DEC2=$(npc auto-decide --trigger archive-failed --seq $SEQ --apply)
-    ACTION=$(printf '%s' "$DEC2" | jq -r '.action')   # skip | abort（不再 force-archive）
-    # 按新 ACTION 执行 skip 或 abort（见下）
+  BC=$(npc phase budget-check --seq $SEQ --phase archive)
+  BC_EXIT=$?
+  if [ $BC_EXIT -ne 0 ] \
+     || [ "$(printf '%s' "$BC" | jq -r '.ok // false')" != "true" ] \
+     || ! printf '%s' "$BC" | jq -e '.exceeded | type == "boolean"' >/dev/null 2>&1; then
+    if [ -n "$AUTO" ]; then
+      DEC2=$(npc auto-decide --trigger budget-check-failed --seq $SEQ --apply)
+      ACTION=$(printf '%s' "$DEC2" | jq -r '.action')
+    else
+      npc state set-progress --seq $SEQ --status needs-user-decision --reason "budget-check-query-failed-archive"
+    fi
+    # 不再执行 ARCH2；跳过该 change 剩余 phase，进入下一个 change（不落入 archive-failed 二次决策分支）
+  elif [ "$(printf '%s' "$BC" | jq -r '.exceeded')" = "true" ]; then
+    if [ -n "$AUTO" ]; then
+      DEC2=$(npc auto-decide --trigger budget-exhausted --seq $SEQ --apply)
+      ACTION=$(printf '%s' "$DEC2" | jq -r '.action')
+    else
+      npc state set-progress --seq $SEQ --status needs-user-decision --reason "budget-exhausted-archive"
+    fi
+    # 不再执行 ARCH2；跳过该 change 剩余 phase，进入下一个 change（不落入 archive-failed 二次决策分支）
+  else
+    ARCH2=$(npc archive run --seq $SEQ)
+    if [ "$(printf '%s' "$ARCH2" | jq -r '.ok')" != "true" ]; then
+      DEC2=$(npc auto-decide --trigger archive-failed --seq $SEQ --apply)
+      ACTION=$(printf '%s' "$DEC2" | jq -r '.action')   # skip | abort（不再 force-archive）
+      # 按新 ACTION 执行 skip 或 abort（见下）
+    fi
   fi
   ```
 - **`abort`**：系统性阻塞止损——将剩余所有 `pending` change 批量标记为 `skipped-auto`，直接跳至 Step 4 finalize；worktree 与 spine 分支保留供人工排查，不做 ff-merge。

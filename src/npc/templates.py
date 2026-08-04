@@ -203,38 +203,31 @@ RESULT: commit=- tasks=<已完成数> tests=fail summary=<path or -> notes=<关�
 def _render_escalation_section(
     escalated: set[str],
     streaks: dict[str, int],
-    recurred: set[str],
     threshold: int,
 ) -> str:
     """渲染"连续复现升级（强制穷举落点清单）"段。
 
     escalated 为空集时返回 ""（fix prompt 与本 change 引入前逐字等价，既有"任意
-    重复即全扫"规则文字不受影响）；非空时对每个升级 category 标注其连续 streak 值与
-    是否存在复现信号（unsubstantiated），并把该 category 段落格式从"列出即可"升级为
-    强制穷举三态清单（已覆盖 / 新增覆盖 / 确认不可达 + 理由）。
+    重复即全扫"规则文字不受影响）；非空时对每个升级 category 标注其连续 streak 值，
+    并把该 category 段落格式从"列出即可"升级为强制穷举三态清单（已覆盖 / 新增覆盖 /
+    确认不可达 + 理由）。
 
-    语义边界（design D7）：复现是"上一轮自报未被后续轮次证实"的强信号，文案统一使用
-    "复现 / 未被证实"，MUST NOT 使用"证伪 / 为假"。
+    change change-wall-clock-budget（design D8）拆除了"自报扫描声明的确定性复现
+    检测"（``category_recurrence_after_sweep_claim`` 机制，近 14 天触发 856 次，
+    复发率过高证明该自报信号本身不可信）——``escalated`` 现在纯由 ``streaks``
+    （连续同 category 出现轮数）决定，不再叠加任何复现信号；对应地本函数不再接受
+    ``recurred`` 参数，也不再产出"复现/未被证实"文案。
     """
     if not escalated:
         return ""
     lines: list[str] = [
         "### 连续复现升级（强制穷举落点清单）",
         "",
-        (
-            f"以下 category 已达连续复现阈值（streak ≥ {threshold}），或存在后续轮次"
-            "复现信号（unsubstantiated，即上一轮全落点扫描自报未被后续轮次证实——"
-            "这是强复现信号，表示上一轮自报未被证实，需本轮重新穷举落点）："
-        ),
+        f"以下 category 已达连续复现阈值（streak ≥ {threshold}）：",
     ]
     for c in sorted(escalated):
         n = int(streaks.get(c, 0))
-        flags: list[str] = []
-        if n >= threshold:
-            flags.append(f"连续 {n} 轮")
-        if c in recurred:
-            flags.append("复现/未被证实")
-        lines.append(f"- {c}（{'，'.join(flags)}）")
+        lines.append(f"- {c}（连续 {n} 轮）")
     lines.append("")
     lines.append(
         "对上列每个 category，本轮 fix.summary.md 的 \"Locations Scanned\" 段 MUST 从"
@@ -256,7 +249,6 @@ def render_fixer(
     blocking_trend: list[int],
     eviction_md: str = "",
     category_streaks: dict[str, int] | None = None,
-    recurred_categories: list[str] | None = None,
     category_streak_threshold: int = 2,
 ) -> str:
     """渲染 Fixer prompt（对应历史 skill 的 §B 段）。
@@ -267,11 +259,12 @@ def render_fixer(
     eviction_md：驱逐上下文 Markdown 段（非空时注入 prompt），包含冲突文件、
     diff 摘要及"解冲突 → git add → git rebase --continue"指令。
 
-    category_streaks / recurred_categories / category_streak_threshold：
-    change ``fix-prompt-exhaustive-sweep`` 的确定性升级层。二者均由 ``trend.py`` 的
-    共享纯函数从 ``entry["phases"]`` 现场重算（design D1/D2），渲染时合并为
-    ``escalated``（连续 streak ≥ 阈值 ∪ 存在复现信号）；``escalated`` 为空集时
-    prompt 与本 change 引入之前逐字等价（既有"任意重复即全扫"规则文字不变）。
+    category_streaks / category_streak_threshold：change ``fix-prompt-exhaustive-
+    sweep`` 的确定性升级层。由 ``trend.py`` 的共享纯函数从 ``entry["phases"]``
+    现场重算（design D1/D2），渲染时得到 ``escalated``（连续 streak ≥ 阈值的
+    category 集合）；``escalated`` 为空集时 prompt 与本 change 引入之前逐字等价
+    （既有"任意重复即全扫"规则文字不变）。此前叠加的"自报扫描声明的确定性复现
+    检测"支路已随 change change-wall-clock-budget 拆除（design D8）。
     """
     summary_path = f"{base}/round-{round_n}.fix.summary.md"
     cats = ", ".join(categories_seen) if categories_seen else "（首轮，暂无）"
@@ -279,12 +272,9 @@ def render_fixer(
     eviction_section = f"\n{eviction_md}\n" if eviction_md else ""
 
     streaks = category_streaks or {}
-    recurred = list(recurred_categories or [])
-    escalated = {
-        c for c, n in streaks.items() if n >= category_streak_threshold
-    } | set(recurred)
+    escalated = {c for c, n in streaks.items() if n >= category_streak_threshold}
     escalation_section = _render_escalation_section(
-        escalated, streaks, set(recurred), category_streak_threshold
+        escalated, streaks, category_streak_threshold
     )
 
     return f"""你是代码修复专家。请修复 Codex review 指出的以下 blocking 问题。

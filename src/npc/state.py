@@ -201,7 +201,7 @@ def _phases_summary(phases: dict) -> str:
     return " → ".join(parts) if parts else "—"
 
 
-def _total_duration_ms(phases: dict) -> int | None:
+def total_duration_ms(phases: dict) -> int | None:
     total = 0
     has_any = False
     for v in phases.values():
@@ -279,7 +279,7 @@ def render_state_md(state: dict) -> str:
         cs = p.get("categories_seen") or []
         if cs:
             lines.append("- Categories Seen: " + ", ".join(cs))
-        td = _total_duration_ms(phases)
+        td = total_duration_ms(phases)
         if td is not None:
             in_progress = any((v or {}).get("status") == "in-progress" for v in phases.values())
             suf = " (so far)" if in_progress else ""

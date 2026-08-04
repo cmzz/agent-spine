@@ -94,6 +94,19 @@ def test_phase_sort_key_ordering():
     ]
 
 
+def test_total_duration_ms_public_api():
+    # change change-wall-clock-budget task 2.1: 私有 _total_duration_ms 提升为
+    # 公开 total_duration_ms，行为与原实现逐字一致。
+    phases = {
+        "implement": {"duration_ms": 1000},
+        "review-r0": {"duration_ms": 500},
+        "fix-r1": {"status": "in-progress"},  # 无 duration_ms，忽略
+    }
+    assert _state.total_duration_ms(phases) == 1500
+    assert _state.total_duration_ms({}) is None
+    assert not hasattr(_state, "_total_duration_ms")
+
+
 def test_fmt_duration_ms():
     assert _state._fmt_duration_ms(0) == "0s"
     assert _state._fmt_duration_ms(1500) == "1s"

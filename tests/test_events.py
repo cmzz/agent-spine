@@ -122,3 +122,231 @@ def test_invalid_phase_rejected(env_setup, capsys, make_args):
         _events.phase_enter(make_args(seq=1, phase="bogus"))
     payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert payload["error"] == "invalid_phase"
+
+
+# ============================================================
+# change change-wall-clock-budget：npc phase budget-check
+# ============================================================
+
+
+def _set_phases(state_json, seq, phases: dict) -> None:
+    """直接写 phases 到 state JSON（不经 render_state_md，避免其自身的
+    ``total_duration_ms`` 求和在测试构造非法值场景时提前崩溃——那是
+    render 路径的既有宽松行为，不是本次测试要验证的对象）。"""
+    state = json.loads(state_json.read_text(encoding="utf-8"))
+    state["progress"][seq - 1]["phases"] = phases
+    state_json.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def test_budget_check_under_budget_not_exceeded(env_setup, capsys, make_args):
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    _set_phases(env_setup.state_json, 1, {"implement": {"status": "done", "duration_ms": 1000}})
+    _events.budget_check(make_args(seq=1, phase="review-r0"))
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["ok"] is True
+    assert payload["exceeded"] is False
+    assert payload["cumulative_ms"] == 1000
+    assert payload["budget_hours"] == 8.0
+
+
+def test_budget_check_over_budget_exceeded_and_emits_telemetry(
+    env_setup, capsys, make_args, monkeypatch
+):
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    over_budget_ms = int(8.0 * 3600 * 1000) + 1
+    _set_phases(
+        env_setup.state_json,
+        1,
+        {"implement": {"status": "done", "duration_ms": over_budget_ms}},
+    )
+    captured = {}
+
+    def fake_emit(**kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(_events._telemetry, "emit_budget_exceeded", fake_emit)
+    _events.budget_check(make_args(seq=1, phase="fix-r1"))
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["exceeded"] is True
+    assert captured["checkpoint"] == "phase-start-gate"
+    assert captured["phase"] == "fix-r1"
+
+
+def test_budget_check_invalid_phase_rejected(env_setup, capsys, make_args):
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    with pytest.raises(SystemExit):
+        _events.budget_check(make_args(seq=1, phase="spec_review-r0"))
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["error"] == "invalid_phase"
+
+
+def test_budget_check_seq_out_of_range(env_setup, capsys, make_args):
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    with pytest.raises(SystemExit):
+        _events.budget_check(make_args(seq=99, phase="implement"))
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["error"] == "seq_out_of_range"
+
+
+def test_budget_check_state_not_found(env_setup, capsys, make_args, tmp_path):
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    env_setup.state_json.unlink()
+    with pytest.raises(SystemExit):
+        _events.budget_check(make_args(seq=1, phase="implement"))
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["error"] == "state_not_found"
+
+
+def test_budget_check_phase_param_does_not_affect_cumulative(env_setup, capsys, make_args):
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    _set_phases(
+        env_setup.state_json,
+        1,
+        {
+            "implement": {"status": "done", "duration_ms": 500},
+            "review-r0": {"status": "done", "duration_ms": 300},
+        },
+    )
+    _events.budget_check(make_args(seq=1, phase="fix-r1"))
+    p1 = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    _events.budget_check(make_args(seq=1, phase="archive"))
+    p2 = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert p1["cumulative_ms"] == p2["cumulative_ms"] == 800
+    assert p1["exceeded"] == p2["exceeded"] is False
+
+
+def test_budget_check_out_of_scope_phase_key_ignored(env_setup, capsys, make_args):
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    huge = int(100 * 3600 * 1000)
+    _set_phases(
+        env_setup.state_json,
+        1,
+        {
+            "implement": {"status": "done", "duration_ms": 100},
+            "spec_review-r0": {"status": "done", "duration_ms": huge},
+        },
+    )
+    _events.budget_check(make_args(seq=1, phase="review-r0"))
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["cumulative_ms"] == 100
+    assert payload["exceeded"] is False
+
+
+def test_budget_check_done_phase_missing_duration_ms_fails_closed(
+    env_setup, capsys, make_args
+):
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    _set_phases(env_setup.state_json, 1, {"implement": {"status": "done"}})
+    with pytest.raises(SystemExit):
+        _events.budget_check(make_args(seq=1, phase="review-r0"))
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["error"] == "budget_check_failed"
+
+
+def test_budget_check_failed_phase_missing_duration_ms_fails_closed(
+    env_setup, capsys, make_args
+):
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    _set_phases(env_setup.state_json, 1, {"implement": {"status": "failed"}})
+    with pytest.raises(SystemExit):
+        _events.budget_check(make_args(seq=1, phase="review-r0"))
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["error"] == "budget_check_failed"
+
+
+def test_budget_check_negative_duration_ms_fails_closed(env_setup, capsys, make_args):
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    _set_phases(
+        env_setup.state_json, 1, {"implement": {"status": "done", "duration_ms": -5}}
+    )
+    with pytest.raises(SystemExit):
+        _events.budget_check(make_args(seq=1, phase="review-r0"))
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["error"] == "budget_check_failed"
+
+
+def test_budget_check_string_duration_ms_fails_closed(env_setup, capsys, make_args):
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    _set_phases(
+        env_setup.state_json, 1, {"implement": {"status": "done", "duration_ms": "oops"}}
+    )
+    with pytest.raises(SystemExit):
+        _events.budget_check(make_args(seq=1, phase="review-r0"))
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["error"] == "budget_check_failed"
+
+
+def test_budget_check_in_progress_phase_missing_duration_ms_ok(env_setup, capsys, make_args):
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    _set_phases(
+        env_setup.state_json,
+        1,
+        {"implement": {"status": "in-progress"}},
+    )
+    _events.budget_check(make_args(seq=1, phase="review-r0"))
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["ok"] is True
+    assert payload["cumulative_ms"] == 0
+    assert payload["exceeded"] is False
+
+
+def test_budget_check_all_empty_zero_not_anomaly(env_setup, capsys, make_args):
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    _events.budget_check(make_args(seq=1, phase="implement"))
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["ok"] is True
+    assert payload["cumulative_ms"] == 0
+    assert payload["exceeded"] is False
+
+
+def test_budget_check_config_error_fails_closed(env_setup, capsys, make_args, tmp_path):
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    npc_dir = env_setup.repo_root / ".npc"
+    npc_dir.mkdir(parents=True, exist_ok=True)
+    (npc_dir / "config.toml").write_text(
+        "[coder]\nwall_clock_budget_hours = -1\n", encoding="utf-8"
+    )
+    with pytest.raises(SystemExit):
+        _events.budget_check(make_args(seq=1, phase="implement"))
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["error"] == "budget_check_failed"
+    assert payload["ok"] is False
+
+
+def test_budget_check_prior_attempts_coalesced(env_setup, capsys, make_args):
+    # design D10：同名 phase 重复尝试各自计入累计。
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    _set_phases(
+        env_setup.state_json,
+        1,
+        {
+            "implement": {
+                "status": "done",
+                "duration_ms": 300,
+                "prior_attempts_duration_ms": 700,
+                "attempt": 2,
+            }
+        },
+    )
+    _events.budget_check(make_args(seq=1, phase="review-r0"))
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["cumulative_ms"] == 1000
+
+
+def test_budget_check_negative_prior_attempts_fails_closed(env_setup, capsys, make_args):
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    _set_phases(
+        env_setup.state_json,
+        1,
+        {
+            "implement": {
+                "status": "done",
+                "duration_ms": 300,
+                "prior_attempts_duration_ms": -1,
+            }
+        },
+    )
+    with pytest.raises(SystemExit):
+        _events.budget_check(make_args(seq=1, phase="review-r0"))
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["error"] == "budget_check_failed"

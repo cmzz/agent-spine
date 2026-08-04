@@ -30,6 +30,8 @@ VALID_TRIGGERS = {
     "commit-not-found",
     "archive-failed",
     "merge-evicted",
+    "budget-exhausted",
+    "budget-check-failed",
 }
 
 # 软阈值；与 skill --auto 默认参数同步。可改但不接 CLI 覆盖（避免主 session 误调）
@@ -77,10 +79,20 @@ def _is_systemic_block(progress: list[dict], trigger: str) -> bool:
     if consecutive >= SYSTEMIC_TRIGGER_CONSECUTIVE:
         return True
 
-    # 规则 2：skipped-auto 占比
-    skipped = sum(1 for e in progress if e.get("status") == "skipped-auto")
-    total = len(progress)
-    if skipped >= SYSTEMIC_SKIP_MIN and skipped / total >= SYSTEMIC_SKIP_RATIO:
+    # 规则 2：skipped-auto 占比——排除因预算耗尽被跳过的 change（change
+    # change-wall-clock-budget，design D12，修复 F3）。budget-exhausted 是设计内
+    # 软阈值命中，MUST NOT 参与系统性阻塞判定的任何检测维度（不只是规则 1），
+    # 分子分母均排除，等价于"只针对非预算跳过 change 子集重新计算一次判定"。
+    # budget-check-failed（基础设施异常）不享受此排除，正常计入（与 D9 既有区分一致）。
+    def _is_budget_exempt(e: dict) -> bool:
+        return e.get("status") == "skipped-auto" and e.get("skipped_reason") == "budget-exhausted"
+
+    skipped = sum(
+        1 for e in progress
+        if e.get("status") == "skipped-auto" and not _is_budget_exempt(e)
+    )
+    total = sum(1 for e in progress if not _is_budget_exempt(e))
+    if total and skipped >= SYSTEMIC_SKIP_MIN and skipped / total >= SYSTEMIC_SKIP_RATIO:
         return True
 
     return False
@@ -115,9 +127,24 @@ def _decide(entry: dict, trigger: str, progress: list[dict] | None = None) -> di
         )
         return out
 
+    # ── 前置：budget-exhausted 专门契约（design D5，同 merge-evicted 形态） ──
+    # 预算耗尽是设计内软阈值命中，MUST 排除在系统性阻塞检测之外（D-4），不给
+    # continue-retry 机会（累计预算不会因重试而下降，只会继续增长）。
+    if trigger == "budget-exhausted":
+        out.update(
+            {
+                "action": "skip",
+                "reason": "wall-clock-budget-exhausted",
+                "set_status": "skipped-auto",
+                "skipped_reason": "budget-exhausted",
+            }
+        )
+        return out
+
     # ── 前置：跨 change 系统性阻塞检测 ──────────────────────────────────────
     # archive-failed 与 merge-evicted 不参与系统性检测（见各自专门契约分支）；
-    # 其余 trigger 均检测。
+    # 其余 trigger 均检测。budget-check-failed 是基础设施性异常，MUST 正常参与
+    # （design D9，与 budget-exhausted 的排除刻意不同）。
     if trigger != "archive-failed" and _is_systemic_block(progress or [], trigger):
         out.update(
             {
@@ -125,6 +152,21 @@ def _decide(entry: dict, trigger: str, progress: list[dict] | None = None) -> di
                 "reason": "systemic-failure",
                 "set_status": "skipped-auto",
                 "set_aborted": True,
+            }
+        )
+        return out
+
+    # ── budget-check-failed：无 continue-retry 语义（design D9） ────────────
+    # 门禁查询本身失败没有"同一 phase 内重试"语义——下次运行到同一插入点会重新
+    # 查询，天然等价于重试，不需要额外计数字段。不比照 budget-exhausted 排除
+    # 系统性检测（上方已正常经过），这里只负责非系统性场景下的确定性收敛。
+    if trigger == "budget-check-failed":
+        out.update(
+            {
+                "action": "skip",
+                "reason": "budget-check-query-failed",
+                "set_status": "skipped-auto",
+                "skipped_reason": "budget-check-failed",
             }
         )
         return out

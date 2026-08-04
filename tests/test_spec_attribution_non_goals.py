@@ -23,8 +23,16 @@ SRC_DIR = REPO_ROOT / "src" / "npc"
 
 
 def test_valid_triggers_unchanged():
-    """VALID_TRIGGERS 集合未新增任何项（本 change 不引入 auto-decide 触发条件）。"""
-    expected = {
+    """VALID_TRIGGERS 集合未新增任何项（本 change 不引入 auto-decide 触发条件）。
+
+    change change-wall-clock-budget（design D5/D9）合法新增了 ``budget-exhausted``/
+    ``budget-check-failed`` 两个 trigger——这与"spec-attribution-telemetry 这次改动
+    本身没有新增 trigger"的原始诉求并不冲突。原实现用精确 `==` 比对一份写死的快照集，
+    会随任何后续合法新增而永久失败；改为 `issubset`：只断言 spec-attribution-telemetry
+    引入时的基线集合仍完整存在（未被移除/未被这次改动本身扩张），不禁止其它 change
+    在其自己的范围内合法新增 trigger。
+    """
+    baseline = {
         "stale",
         "max-rounds",
         "agent-timeout-exhausted",
@@ -36,7 +44,7 @@ def test_valid_triggers_unchanged():
         "archive-failed",
         "merge-evicted",
     }
-    assert _auto_decide.VALID_TRIGGERS == expected
+    assert baseline.issubset(_auto_decide.VALID_TRIGGERS)
 
 
 def test_blocking_severities_unchanged():

@@ -211,7 +211,14 @@ def _get_entry(state: dict, seq: int) -> dict:
 def _do_phase_enter(
     p: _paths.Paths, seq: int, phase: str, *, extra: dict | None = None
 ) -> dict:
-    """phase enter 的纯内部版本。"""
+    """phase enter 的纯内部版本。
+
+    change change-wall-clock-budget（design D10）：同名 phase 被重新进入时
+    （implement 超时重派、fix-rN 同轮次失败重试、archive 失败后 force-archive
+    二次尝试），把上一条已存在记录已经产生的贡献值（`duration_ms` +
+    `prior_attempts_duration_ms`）滚存进新记录的 `prior_attempts_duration_ms`
+    字段，不得丢弃——否则累计墙钟预算查询会永久漏算更早尝试的时长。
+    """
     _events._validate_phase(phase)
     started_at = _io.now_iso()
     started_ms = _io.now_ms()
@@ -225,10 +232,22 @@ def _do_phase_enter(
             base.mkdir(parents=True, exist_ok=True)
             entry["base"] = str(base)
         phases = entry.setdefault("phases", {})
+        existing = phases.get(phase)
+        prior_ms = 0
+        attempt_n = 1
+        if existing:
+            # 同名 phase 被重新进入：把上一条记录（无论 status=done 还是 failed）
+            # 已产生的贡献值滚存，不丢弃（design D10，修复 F1）。
+            prior_ms = int(existing.get("prior_attempts_duration_ms") or 0)
+            if existing.get("duration_ms") is not None:
+                prior_ms += int(existing["duration_ms"])
+            attempt_n = int(existing.get("attempt") or 1) + 1
         phases[phase] = {
             "status": "in-progress",
             "started_at": started_at,
             "started_ms": started_ms,
+            "attempt": attempt_n,
+            "prior_attempts_duration_ms": prior_ms,
             **extra,
         }
         captured["change_id"] = entry["change_id"]
@@ -328,6 +347,13 @@ def _do_phase_exit(
             new_phase["started_ms"] = started_ms
         if cur.get("generator_backend"):
             new_phase["generator_backend"] = cur["generator_backend"]
+        # 保留本次尝试的 attempt/prior_attempts_duration_ms（design D10）：这两个
+        # 字段由 _do_phase_enter 写入 in-progress 记录，exit 时必须原样保留，
+        # 否则 budget-check 读取侧无法看到"此前已结束尝试的滚存时长"。
+        if "attempt" in cur:
+            new_phase["attempt"] = cur["attempt"]
+        if "prior_attempts_duration_ms" in cur:
+            new_phase["prior_attempts_duration_ms"] = cur["prior_attempts_duration_ms"]
         new_phase.update(extra)
         phases[phase] = new_phase
         # progress 字段批量更新
@@ -386,11 +412,78 @@ def _do_phase_exit(
             outcome_reason=extra.get("reason") if isinstance(extra, dict) else None,
             extra=telemetry_extra or None,
         )
+    # 结算观测（change change-wall-clock-budget，design D11/D13）：纯观测，不得影响
+    # 本次 phase-exit 的既有返回值/副作用（不向上传播异常、不改变返回体）。不调用
+    # auto-decide、不改 progress.status；结算检查自身失败 MUST NOT 完全静默，见 D13。
+    _run_budget_settlement_observation_safely(p, seq, phase, captured["change_id"])
     return {
         "change_id": captured["change_id"],
         "base": captured["base"],
         "duration_ms": captured["duration_ms"],
     }
+
+
+# ============================================================
+# 累计墙钟预算结算观测（change change-wall-clock-budget，design D11/D13）
+# ============================================================
+
+
+def _emit_budget_settlement_observation(
+    p: _paths.Paths, seq: int, phase: str, change_id: str
+) -> None:
+    """纯观测：读一次累计墙钟、比对预算，超限则 emit 一条可区分的结算记录。
+
+    与 events.py::budget_check（门禁路径）复用同一份范围过滤 + 合法性校验逻辑
+    （`_events._scoped_valid_phases`），但 MUST NOT 写任何 state（不调用
+    `_state.update_state`/`state.set_progress`）——超限与否均不改变
+    `progress[seq-1]` 的任何字段（design D11 「state 侧边界」）。任何异常均向上
+    传播，由调用方 `_run_budget_settlement_observation_safely` 负责兜底。
+    """
+    state = _state.read_state(p.state_json)
+    entry = _get_entry(state, seq)
+    phases = entry.get("phases") or {}
+    scoped = _events._scoped_valid_phases(phases)
+    cumulative_ms = _state.total_duration_ms(scoped) or 0
+    cfg = load_config(p.repo_root)
+    budget_ms = int(cfg.coder.wall_clock_budget_hours * 3600 * 1000)
+    if cumulative_ms >= budget_ms:
+        _telemetry.emit_budget_exceeded(
+            proj_key=p.proj_key,
+            canonical_proj_key=p.canonical_proj_key,
+            run_ts=p.run_ts,
+            change_seq=seq,
+            change_id=change_id,
+            phase=phase,
+            cumulative_ms=cumulative_ms,
+            budget_ms=budget_ms,
+            budget_hours=cfg.coder.wall_clock_budget_hours,
+            checkpoint="phase-exit-settlement",
+        )
+
+
+def _run_budget_settlement_observation_safely(
+    p: _paths.Paths, seq: int, phase: str, change_id: str
+) -> None:
+    """结算观测的唯一调用入口（design D13）。纯观测边界：MUST NOT 阻断已完成的
+    phase-exit、MUST NOT 触发 auto-decide/收敛、MUST NOT 向调用方传播任何异常。
+    检测本身失败时 MUST best-effort 留一条可查的失败记录，不得完全静默——该记录
+    的写入失败同样 MUST NOT 传播（双层保护）。
+    """
+    try:
+        _emit_budget_settlement_observation(p, seq, phase, change_id)
+    except Exception as exc:
+        try:
+            _telemetry.emit_budget_settlement_check_failed(
+                proj_key=p.proj_key,
+                canonical_proj_key=p.canonical_proj_key,
+                run_ts=p.run_ts,
+                change_seq=seq,
+                change_id=change_id,
+                phase=phase,
+                error=type(exc).__name__,
+            )
+        except Exception:
+            pass  # 留痕本身失败：吞掉，不得让这一层失败反过来影响 phase-exit
 
 
 def _do_review_phase_exit_and_trend(
@@ -424,22 +517,7 @@ def _do_review_phase_exit_and_trend(
         if started_ms is not None:
             new_phase["started_ms"] = started_ms
 
-        # 复现检测（change fix-prompt-exhaustive-sweep，design D5）：写入本轮 review
-        # categories 前后各现场重算一次复现，差集即"本轮新增的复现条目"。MUST NOT 落盘
-        # 任何持久化复现字段——纯 entry["phases"] 现场重算，仅用于当轮即时发 telemetry。
-        recurred_before = _trend.recurred_categories(
-            {k: v for k, v in phases.items() if k != phase}
-        )
         phases[phase] = new_phase
-        recurred_after = _trend.recurred_categories(phases)
-        _before_keys = {
-            (d["category"], d["claimed_at_round"]) for d in recurred_before
-        }
-        captured["new_recurrences"] = [
-            d
-            for d in recurred_after
-            if (d["category"], d["claimed_at_round"]) not in _before_keys
-        ]
 
         trend = list(entry.get("blocking_trend") or [])
         if not trend:
@@ -468,20 +546,6 @@ def _do_review_phase_exit_and_trend(
         captured["rounds_since_strict_decrease"] = new_rsd
 
     _state.update_state(p.state_json, p.state_md, mutate)
-    # 本轮新增复现条目 → 逐条发 telemetry（best-effort，不阻塞主流程；design D5）。
-    # 差集为空则不发；已在更早轮次记为复现的条目不重复发（差集按 (category,
-    # claimed_at_round) 去重）。
-    for rec in captured.get("new_recurrences") or []:
-        _telemetry.emit_category_recurrence(
-            proj_key=p.proj_key,
-            canonical_proj_key=p.canonical_proj_key,
-            run_ts=p.run_ts,
-            change_seq=seq,
-            change_id=captured["change_id"],
-            category=rec["category"],
-            claimed_at_round=rec["claimed_at_round"],
-            recurred_at_round=rec["recurred_at_round"],
-        )
     base = Path(captured["base"])
     event_name = _events._phase_base_event_name(phase) + ".done"
     _events.append_event(
@@ -500,6 +564,11 @@ def _do_review_phase_exit_and_trend(
             "categories": metrics.get("categories"),
         },
     )
+    # 结算观测（change change-wall-clock-budget，design D11/D13）：纯观测，不得影响
+    # 本次 review phase-exit 的既有返回值/副作用。review-rN 不经 _do_phase_exit
+    # （有自己的一次性 mutate 装订，见本函数），因此在此单独调用一次，确保结算观测
+    # 覆盖全部四类 in-scope phase 的 exit 点，不遗漏 review-rN。
+    _run_budget_settlement_observation_safely(p, seq, phase, captured["change_id"])
     return {
         "stale": captured["rounds_since_strict_decrease"] >= STALE_THRESHOLD,
         "rounds_since_strict_decrease": captured["rounds_since_strict_decrease"],

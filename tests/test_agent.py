@@ -320,7 +320,9 @@ def _extract_escalation(text: str) -> str:
 
 
 def test_fix_render_escalation_streak_and_recurrence(env_setup, make_args, capsys):
-    """连续 2 轮同 category（达阈值）+ 复现信号 → fix prompt 强制穷举段落。"""
+    """连续 2 轮同 category（达阈值）→ fix prompt 强制穷举段落（design D8：升级判定
+    现在纯由 streak 决定，不再叠加复现信号，"复现/未被证实"文案已随
+    ``category_recurrence_after_sweep_claim`` 一并拆除）。"""
     _bootstrap(env_setup, make_args, capsys, "add-foo")
     state = _state.read_state(env_setup.state_json)
     base = Path(state["progress"][0]["base"])
@@ -352,7 +354,7 @@ def test_fix_render_escalation_streak_and_recurrence(env_setup, make_args, capsy
     assert esc  # 升级段出现
     assert "error-handling" in esc
     assert "连续 2 轮" in esc
-    assert "复现/未被证实" in esc
+    assert "复现/未被证实" not in esc
     assert "强制穷举清单" in esc
 
 
