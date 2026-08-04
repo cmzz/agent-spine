@@ -255,6 +255,24 @@ def _decide(entry: dict, trigger: str, progress: list[dict] | None = None) -> di
     return out
 
 
+def _find_active_in_progress_phase(entry: dict) -> str | None:
+    """扫描 ``entry["phases"]``，返回第一个 ``status == "in-progress"`` 的 phase 名；
+    没有则返回 ``None``（round-5 review 修复 F1 的显式拒绝守卫用）。
+
+    与 ``_close_exhausted_active_attempt`` 内部的单 phase 检查共用同一份
+    "in-progress 即活跃 attempt" 判据，但这里不依赖调用方传入的 ``phase`` ——
+    专门用来回答"即便调用方没传 --phase，state 里是否其实存在一个本该被关闭
+    却将被静默遗漏的活跃 attempt"这个问题。
+    """
+    phases = entry.get("phases")
+    if not isinstance(phases, dict):
+        return None
+    for name, cur in phases.items():
+        if isinstance(cur, dict) and cur.get("status") == "in-progress":
+            return name
+    return None
+
+
 def _close_exhausted_active_attempt(p: _paths.Paths, seq: int, phase: str) -> None:
     """``agent-timeout-exhausted`` 决策落地（``--apply``）前，把仍是 in-progress 的
     活跃 attempt 通过通用 phase-exit 生命周期原子关闭（round-4 review 修复 F2）。
@@ -345,7 +363,29 @@ def cli(args: argparse.Namespace) -> None:
         # 之前，先把仍活跃的 in-progress attempt 经通用 phase-exit 生命周期关闭，
         # 让它的 duration_ms 与结算观测不再被永久遗漏（见 _close_exhausted_active_attempt）。
         if trigger == "agent-timeout-exhausted":
-            _close_exhausted_active_attempt(p, seq, getattr(args, "phase", None))
+            phase_arg = getattr(args, "phase", None)
+            # round-5 review 修复 F1：若调用方没传 --phase，_close_exhausted_active_attempt
+            # 会静默 no-op——round-4 之后仍复现的根因正是四个生产调用点漏传 --phase，
+            # 而 no-op 不会报错，缺陷得以在两轮 review 间潜伏。这里把"本该关闭却因缺
+            # --phase 而被静默放过"的场景改为显式失败：仅当 state 中确实存在一个
+            # in-progress 活跃 attempt（否则本就无需关闭，缺 --phase 不构成问题，
+            # 例如 exhausted 发生在尚未 _do_phase_enter 的边界场景）时才拒绝。
+            if not phase_arg:
+                active_phase = _find_active_in_progress_phase(entry)
+                if active_phase:
+                    _io.emit_error(
+                        "missing_phase_for_exhausted_apply",
+                        (
+                            f"trigger=agent-timeout-exhausted --apply 缺少 --phase，"
+                            f"但 seq={seq} 存在活跃 in-progress phase={active_phase!r}；"
+                            "缺失 --phase 会导致该 attempt 的 duration_ms 与结算观测被"
+                            "静默遗漏（round-5 review 修复 F1）。调用方 MUST 传 "
+                            f"--phase {active_phase!r}"
+                        ),
+                        exit_code=2,
+                    )
+                    return
+            _close_exhausted_active_attempt(p, seq, phase_arg)
 
         set_status = decision.get("set_status")
         inc_key = decision.get("increment_retry_key")

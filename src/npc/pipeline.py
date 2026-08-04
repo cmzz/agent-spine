@@ -638,6 +638,35 @@ def _reconcile_and_check_budget_gate(p: _paths.Paths, seq: int, phase: str) -> d
     reason = (
         "budget-check-query-failed-post-enter" if query_failed else "budget-exceeded-post-enter"
     )
+
+    # round-5 review 修复 F2：真正超限（非查询自身失败）时，MUST 额外记一条
+    # checkpoint="phase-start-gate" 的门禁拦截 telemetry ——与 events.py::budget_check
+    # 的既有 pre-enter 门禁使用同一 checkpoint 语义，和下方 `_do_phase_exit` 内置的
+    # phase-exit-settlement 结算观测（design D11/D13，任意 phase 正常收尾时"顺带"
+    # 观测一次，不代表真的拦下过 spawn）明确区分。若省略这一条，这次真实拦截会
+    # 只留下一条与其他普通结算观测无法区分的记录，reviewer 已指出这会让"实际
+    # 阻止 spawn 的门禁"在可观测性上被错误归类为纯观测（同 F2 finding 的核心不变量：
+    # 真实拦截 MUST 可被单独识别）。query_failed 分支不产出该事件——与
+    # events.py::budget_check 对查询失败同样不 emit phase.budget_exceeded 的既有
+    # 先例保持一致（查询失败的可观测性走后续 `npc auto-decide --trigger
+    # budget-check-failed` 产生的 auto_decide.decision 事件，不重复建模）。
+    if not query_failed:
+        try:
+            _telemetry.emit_budget_exceeded(
+                proj_key=p.proj_key,
+                canonical_proj_key=p.canonical_proj_key,
+                run_ts=p.run_ts,
+                change_seq=seq,
+                change_id=change_id,
+                phase=phase,
+                cumulative_ms=cumulative_ms if cumulative_ms is not None else 0,
+                budget_ms=budget_ms if budget_ms is not None else 0,
+                budget_hours=cfg.coder.wall_clock_budget_hours,
+                checkpoint="phase-start-gate",
+            )
+        except Exception:
+            pass  # telemetry 留痕失败 MUST NOT 反过来阻断门禁本身的拦截效果
+
     _do_phase_exit(
         p,
         seq,

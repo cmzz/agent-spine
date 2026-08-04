@@ -281,6 +281,43 @@ fi
 ```bash
 IMPL_FAILED=false   # 每个 SEQ 开始时重置；deferred=true record 失败时置 true，通知 3b 跳过 review
 IMPL=$(npc implement run --seq $SEQ)
+# post-enter 累计墙钟预算门禁（round-5 review 修复 F2）：`npc implement run` 内部
+# `_do_phase_enter` 之后、任何 spawn/渲染之前已跑过一次门禁复查（design D4 补充
+# 点，见 pipeline._reconcile_and_check_budget_gate）——命中时 `.ok=false` 且 `.error`
+# 恒为结构化值 `"budget_exceeded"`（超限）或 `"budget_check_failed"`（查询自身失败），
+# 不靠字符串匹配 `.detail`。MUST 在下方通用 `.ok` 检查之前先按 `.error` 分流到
+# budget-exhausted/budget-check-failed 专属双档路径（复用 6 处既有门禁插入点、
+# 3d 表中"唯二"不走标准 AskUserQuestion 的语义）——MUST NOT 落入下方
+# `implementer-failed` 通用分支，否则预算门禁会被当作普通 coder 失败重试，等于
+# 门禁被绕过（round-5 review F2 的核心问题）。
+IMPL_ERROR=$(printf '%s' "$IMPL" | jq -r '.error // empty')
+if [ "$IMPL_ERROR" = "budget_check_failed" ]; then
+  if [ -n "$AUTO" ]; then
+    DEC=$(npc auto-decide --trigger budget-check-failed --seq $SEQ --apply)
+    ACTION=$(printf '%s' "$DEC" | jq -r '.action')
+  else
+    npc state set-progress --seq $SEQ --status needs-user-decision --reason "budget-check-query-failed-implement-post-enter"
+  fi
+  # ACTION 统一按 3d 分发器语义收敛（同 3a/3c/force-archive 既有 4 处内联门禁，
+  # 修复 round-4 review F3 的同一不变量）：
+  if [ -n "$AUTO" ] && [ "$ACTION" = "abort" ]; then
+    { 系统性阻塞：把剩余 pending change 标记 skipped-auto，直接跳至 Step 4 finalize（同 3d abort 分支）; }
+  else
+    { 跳过该 change 剩余 phase，进入下一个 change（不是整个 run abort，除非系统性检测触发）; continue; }
+  fi
+elif [ "$IMPL_ERROR" = "budget_exceeded" ]; then
+  if [ -n "$AUTO" ]; then
+    DEC=$(npc auto-decide --trigger budget-exhausted --seq $SEQ --apply)
+    ACTION=$(printf '%s' "$DEC" | jq -r '.action')
+  else
+    npc state set-progress --seq $SEQ --status needs-user-decision --reason "budget-exhausted-implement-post-enter"
+  fi
+  if [ -n "$AUTO" ] && [ "$ACTION" = "abort" ]; then
+    { 系统性阻塞：把剩余 pending change 标记 skipped-auto，直接跳至 Step 4 finalize（同 3d abort 分支）; }
+  else
+    { 跳过该 change 剩余 phase，进入下一个 change; continue; }
+  fi
+fi
 [ "$(printf '%s' "$IMPL" | jq -r '.ok')" = "true" ] || { 进入 Step 3d 决策点; }
 ```
 
@@ -301,8 +338,12 @@ IMPL=$(npc implement run --seq $SEQ)
     ACTION=$(printf '%s' "$DEC" | jq -r '.action')
     # 按 ACTION 执行（同 3d）
   elif [ "$(printf '%s' "$BUDGET" | jq -r '.exhausted')" = "true" ]; then
-    # 预算耗尽，直接转决策点（不再 spawn）
-    DEC=$(npc auto-decide --trigger agent-timeout-exhausted --seq $SEQ --apply)
+    # 预算耗尽，直接转决策点（不再 spawn）。--phase implement 必传（round-5 review
+    # 修复 F1）：exhausted 决策落地前，auto-decide 需要原子关闭 implement 这条仍
+    # in-progress 的活跃 attempt（否则 duration_ms/结算观测被静默遗漏——旧代码漏
+    # 传 --phase 时 `_close_exhausted_active_attempt` 会 no-op，round-4 F2 因此实际
+    # 未修复）。
+    DEC=$(npc auto-decide --trigger agent-timeout-exhausted --seq $SEQ --phase implement --apply)
     ACTION=$(printf '%s' "$DEC" | jq -r '.action')   # 通常 skip
     # 按 ACTION 执行（skip → 继续下一 change；abort → 进 Step 4）
   else
@@ -317,7 +358,9 @@ IMPL=$(npc implement run --seq $SEQ)
       if [ $RT_EXIT -ne 0 ] \
          || [ "$(printf '%s' "$RT" | jq -r '.ok // false')" != "true" ] \
          || [ "$(printf '%s' "$RT" | jq -r '.exhausted')" = "true" ]; then
-        DEC=$(npc auto-decide --trigger agent-timeout-exhausted --seq $SEQ --apply)
+        # 同上：--phase implement 必传（round-5 review 修复 F1），原子关闭这条
+        # 已真实消耗过墙钟时间的活跃 attempt。
+        DEC=$(npc auto-decide --trigger agent-timeout-exhausted --seq $SEQ --phase implement --apply)
         ACTION=$(printf '%s' "$DEC" | jq -r '.action')   # skip
         # 按 ACTION 执行
       else
@@ -456,11 +499,27 @@ while [ "$(printf '%s' "$R" | jq -r '.blocking')" -gt 0 ] \
   FIX=$(npc fix run --seq $SEQ --round $N)
   # 先检查 .ok（不变量 2）：deferred=false 时 npc 内部已 spawn→record，.ok 反映 record 结果；
   # deferred=true 时 .ok 仅代表 prompt 渲染成功，record 失败留给后续内层循环处理。
-  # 无论哪种模式，.ok=false 均必须进 3d fixer-failed，不得只 break。
+  # 无论哪种模式，.ok=false 均必须进 3d，不得只 break——但 post-enter 预算门禁（F2）
+  # 命中时 `.error` 恒为结构化值 `budget_exceeded`/`budget_check_failed`，MUST 先按
+  # 该字段分流到 budget-* 专属路径，MUST NOT 落入下方通用 fixer-failed 分支：
   if [ "$(printf '%s' "$FIX" | jq -r '.ok')" != "true" ]; then
-    DEC=$(npc auto-decide --trigger fixer-failed --seq $SEQ --apply)
-    ACTION=$(printf '%s' "$DEC" | jq -r '.action')
     FIX_EXHAUSTED=true
+    FIX_ERROR=$(printf '%s' "$FIX" | jq -r '.error // empty')
+    if [ "$FIX_ERROR" = "budget_exceeded" ] || [ "$FIX_ERROR" = "budget_check_failed" ]; then
+      case "$FIX_ERROR" in
+        budget_exceeded) GATE_TRIGGER=budget-exhausted; GATE_REASON="budget-exhausted-fix-r${N}-post-enter" ;;
+        *) GATE_TRIGGER=budget-check-failed; GATE_REASON="budget-check-query-failed-fix-r${N}-post-enter" ;;
+      esac
+      if [ -n "$AUTO" ]; then
+        DEC=$(npc auto-decide --trigger $GATE_TRIGGER --seq $SEQ --apply)
+        ACTION=$(printf '%s' "$DEC" | jq -r '.action')
+      else
+        npc state set-progress --seq $SEQ --status needs-user-decision --reason "$GATE_REASON"
+      fi
+    else
+      DEC=$(npc auto-decide --trigger fixer-failed --seq $SEQ --apply)
+      ACTION=$(printf '%s' "$DEC" | jq -r '.action')
+    fi
     break
   fi
 
@@ -486,8 +545,10 @@ while [ "$(printf '%s' "$R" | jq -r '.blocking')" -gt 0 ] \
         break 2
       fi
       if [ "$(printf '%s' "$BUDGET" | jq -r '.exhausted')" = "true" ]; then
-        # 预算耗尽，不再 spawn，转决策点
-        DEC=$(npc auto-decide --trigger agent-timeout-exhausted --seq $SEQ --apply)
+        # 预算耗尽，不再 spawn，转决策点。--phase "$FIX_PHASE" 必传（round-5 review
+        # 修复 F1）：与 3a 同理，原子关闭这条仍 in-progress 的 fix-rN 活跃 attempt，
+        # 否则 duration_ms/结算观测被静默遗漏。
+        DEC=$(npc auto-decide --trigger agent-timeout-exhausted --seq $SEQ --phase "$FIX_PHASE" --apply)
         ACTION=$(printf '%s' "$DEC" | jq -r '.action')
         FIX_EXHAUSTED=true   # 标记走预算耗尽路径，post-loop 需按 ACTION 分发
         break 2  # 同时跳出内层循环和外层 while
@@ -502,7 +563,8 @@ while [ "$(printf '%s' "$R" | jq -r '.blocking')" -gt 0 ] \
         if [ $RT_EXIT -ne 0 ] \
            || [ "$(printf '%s' "$RT" | jq -r '.ok // false')" != "true" ] \
            || [ "$(printf '%s' "$RT" | jq -r '.exhausted')" = "true" ]; then
-          DEC=$(npc auto-decide --trigger agent-timeout-exhausted --seq $SEQ --apply)
+          # 同上：--phase "$FIX_PHASE" 必传（round-5 review 修复 F1）。
+          DEC=$(npc auto-decide --trigger agent-timeout-exhausted --seq $SEQ --phase "$FIX_PHASE" --apply)
           ACTION=$(printf '%s' "$DEC" | jq -r '.action')
           FIX_EXHAUSTED=true   # 标记走预算耗尽路径，post-loop 需按 ACTION 分发
           break 2  # 同时跳出内层循环和外层 while
@@ -652,7 +714,7 @@ npc lessons record --seq $SEQ >/dev/null 2>&1 || true
 | 累计墙钟预算超限（下一 phase 前） | `budget-exhausted` |
 | 累计墙钟预算门禁查询失败（下一 phase 前） | `budget-check-failed` |
 
-`budget-exhausted` 与 `budget-check-failed` 是**唯二**不遵循标准 3d 双档分叉（auto 走 `npc auto-decide`、交互走 `AskUserQuestion`）的触发场景（change change-wall-clock-budget，design D4/D7/D9）——交互档 MUST NOT 用 `AskUserQuestion` 询问是否续跑或是否忽略查询失败继续，两者均直接落 `needs-user-decision`（前者 D-3，后者 D9）。二者 reason 字符串前缀严格区分（`budget-exhausted-*` vs `budget-check-query-failed-*`），不得混用，以满足"查询失败不得误报为预算超限"。这两个触发的分支已在上方 6 处门禁插入点（3a/3b 段首/循环体顶部/循环体内 review 前/3c 段首/force-archive）就地处理，不经过下方的通用 `npc auto-decide --trigger <上表对应值>` 调用路径。
+`budget-exhausted` 与 `budget-check-failed` 是**唯二**不遵循标准 3d 双档分叉（auto 走 `npc auto-decide`、交互走 `AskUserQuestion`）的触发场景（change change-wall-clock-budget，design D4/D7/D9）——交互档 MUST NOT 用 `AskUserQuestion` 询问是否续跑或是否忽略查询失败继续，两者均直接落 `needs-user-decision`（前者 D-3，后者 D9）。二者 reason 字符串前缀严格区分（`budget-exhausted-*` vs `budget-check-query-failed-*`），不得混用，以满足"查询失败不得误报为预算超限"。这两个触发的分支已在上方 8 处门禁插入点（3a 段首/3a `npc implement run` post-enter/3b 段首/循环体顶部/循环体内 `npc fix run` post-enter/循环体内 review 前/3c 段首/force-archive）就地处理，不经过下方的通用 `npc auto-decide --trigger <上表对应值>` 调用路径。新增的两处 post-enter 插入点（round-5 review 修复 F2）识别的是 `npc implement/fix run` 返回体里的结构化 `.error` 字段（`budget_exceeded`/`budget_check_failed`），MUST NOT 靠字符串匹配 `.detail`，也 MUST NOT 落入下方 `implementer-failed`/`fixer-failed` 通用分支——否则预算门禁会被当成普通 coder/fixer 失败重试，等于门禁被绕过。
 
 ```bash
 DEC=$(npc auto-decide --trigger <上表对应值> --seq $SEQ --apply)

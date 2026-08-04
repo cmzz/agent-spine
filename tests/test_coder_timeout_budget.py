@@ -230,6 +230,102 @@ class TestTimeoutExhaustedAutoDecide:
 
 
 # ============================================================
+# 3.2b  round-5 review 修复 F1：缺 --phase 且存在活跃 attempt 时 MUST 显式拒绝
+# ============================================================
+
+
+class TestAgentTimeoutExhaustedApplyRequiresPhaseWhenActiveAttempt:
+    """round-5 review F1 的核心不变量：`agent-timeout-exhausted --apply` 若省略
+    `--phase`，`_close_exhausted_active_attempt` 是纯 no-op——round-4 之后仍复现
+    的根因正是四个生产调用点漏传 `--phase`，而 no-op 不报错，缺陷得以在两轮
+    review 之间潜伏。这里驱动真实 `_auto_decide.cli`（不 mock 内部），断言：
+    (a) 存在活跃 in-progress attempt 时缺 `--phase` MUST 显式失败（非 0 退出码 +
+        错误 JSON），MUST NOT 静默产出一个看似正常的 skip 决策；
+    (b) 失败路径 MUST NOT 触碰 state（活跃 phase 原样保留 in-progress，progress
+        状态不被写成 skipped-auto）；
+    (c) 传了正确的 `--phase` 则照常成功关闭并产出 skip 决策（不破坏既有行为）；
+    (d) 没有任何活跃 attempt 时，缺 `--phase` 仍是安全 no-op（不误伤本就无需
+        关闭的场景，如 exhausted 发生在尚未 `_do_phase_enter` 的边界）。
+    """
+
+    def test_missing_phase_with_active_attempt_rejected_not_silent_noop(
+        self, env_setup, capsys, make_args
+    ):
+        _bootstrap(env_setup, capsys, make_args, "cid-f1-guard")
+
+        # 制造一条真实活跃的 in-progress attempt（同生产路径：coder 超时后
+        # phase 仍 in-progress，见 record_timeout 不触碰 phase 记录的 D-2 裁决）。
+        _pipeline._do_phase_enter(env_setup, 1, "fix-r1")
+        capsys.readouterr()
+        for _ in range(5):
+            _agent.record_timeout(
+                _mk(env_setup, make_args, seq=1, phase="fix-r1", base=None, mult=None, max_sec=None)
+            )
+            capsys.readouterr()
+
+        with pytest.raises(SystemExit) as exc:
+            _auto_decide.cli(
+                _mk(env_setup, make_args, seq=1, trigger="agent-timeout-exhausted", apply=True)
+            )
+        assert exc.value.code == 2, "缺 --phase 且存在活跃 attempt MUST 非 0 退出，不得静默成功"
+
+        payload = _read_emit(capsys)
+        assert payload["ok"] is False
+        assert payload["error"] == "missing_phase_for_exhausted_apply"
+
+        # state MUST 保持原样：活跃 attempt 仍 in-progress，progress 状态未被写坏。
+        s = json.loads(env_setup.state_json.read_text())
+        entry = s["progress"][0]
+        assert entry["phases"]["fix-r1"]["status"] == "in-progress", (
+            "拒绝路径 MUST NOT 触碰活跃 phase 记录"
+        )
+        assert entry["status"] != "skipped-auto", (
+            "拒绝路径 MUST NOT 产出看似正常的 skip 决策/状态写入"
+        )
+
+    def test_correct_phase_still_closes_and_decides_skip(self, env_setup, capsys, make_args):
+        """传了正确的 --phase 时行为不变：照常关闭活跃 attempt 并产出 skip。"""
+        _bootstrap(env_setup, capsys, make_args, "cid-f1-guard-ok")
+
+        _pipeline._do_phase_enter(env_setup, 1, "fix-r1")
+        capsys.readouterr()
+        for _ in range(5):
+            _agent.record_timeout(
+                _mk(env_setup, make_args, seq=1, phase="fix-r1", base=None, mult=None, max_sec=None)
+            )
+            capsys.readouterr()
+
+        _auto_decide.cli(
+            _mk(
+                env_setup, make_args, seq=1,
+                trigger="agent-timeout-exhausted", phase="fix-r1", apply=True,
+            )
+        )
+        decision = _read_emit(capsys)
+        assert decision["ok"] is True
+        assert decision["action"] == "skip"
+
+        s = json.loads(env_setup.state_json.read_text())
+        entry = s["progress"][0]
+        assert entry["phases"]["fix-r1"]["status"] == "failed"
+        assert entry["status"] == "skipped-auto"
+
+    def test_missing_phase_without_any_active_attempt_is_safe_noop(
+        self, env_setup, capsys, make_args
+    ):
+        """没有任何活跃 attempt 时（如 exhausted 发生在尚未 _do_phase_enter 的
+        边界场景），缺 --phase 仍是安全 no-op——不得误伤这个合法场景。"""
+        _bootstrap(env_setup, capsys, make_args, "cid-f1-guard-no-active")
+
+        _auto_decide.cli(
+            _mk(env_setup, make_args, seq=1, trigger="agent-timeout-exhausted", apply=True)
+        )
+        decision = _read_emit(capsys)
+        assert decision["ok"] is True
+        assert decision["action"] == "skip"
+
+
+# ============================================================
 # 3.3  守卫测试：spine-run.md 含 timeout-budget 调用（skill 契约不回退）
 # ============================================================
 
@@ -278,6 +374,110 @@ class TestSpineRunSkillContract:
         检测标志：内层 while true 与 break 2 必须共存（用于同 phase 重试）。"""
         assert "while true" in spine_run_text, "inner retry loop (while true) missing in fix branch"
         assert "break 2" in spine_run_text, "break 2 (exit both loops on exhausted) missing"
+
+    def test_spine_run_all_agent_timeout_exhausted_calls_pass_phase(self, spine_run_text):
+        """round-5 review 修复 F1 的结构守卫：spine-run.md 中每一处生产
+        `--trigger agent-timeout-exhausted ... --apply` 调用都必须在同一行内带
+        `--phase`——四个真实编排调用点缺 `--phase` 正是 F1 复现两轮的根因
+        （`_close_exhausted_active_attempt` 静默 no-op，round-4 F2 实际未修复）。
+        逐行核对，不接受"文件里某处出现过 --phase"这种弱断言。"""
+        exhausted_lines = [
+            line
+            for line in spine_run_text.splitlines()
+            if "--trigger agent-timeout-exhausted" in line and "--apply" in line
+        ]
+        assert len(exhausted_lines) == 4, (
+            f"预期恰好 4 处生产 agent-timeout-exhausted --apply 调用点，实际找到 "
+            f"{len(exhausted_lines)} 处：{exhausted_lines}"
+        )
+        for line in exhausted_lines:
+            assert "--phase" in line, f"agent-timeout-exhausted --apply 调用缺 --phase：{line!r}"
+
+        implement_phase_calls = [ln for ln in exhausted_lines if "--phase implement" in ln]
+        fix_phase_calls = [ln for ln in exhausted_lines if '--phase "$FIX_PHASE"' in ln]
+        assert len(implement_phase_calls) == 2, (
+            "3a 两处 agent-timeout-exhausted 调用都必须传 --phase implement"
+        )
+        assert len(fix_phase_calls) == 2, (
+            '3b 两处 agent-timeout-exhausted 调用都必须传 --phase "$FIX_PHASE"'
+        )
+
+    def test_spine_run_post_enter_budget_error_routed_before_generic_failed_trigger(
+        self, spine_run_text
+    ):
+        """round-5 review 修复 F2 的结构守卫：`npc implement run` / `npc fix run`
+        返回体的 `.error` 字段（budget_exceeded / budget_check_failed）必须在
+        通用 `implementer-failed` / `fixer-failed` 判定之前被拦截分流，否则预算
+        门禁会被当作普通 coder/fixer 失败重试，等于门禁被绕过。"""
+        impl_run_pos = spine_run_text.find("IMPL=$(npc implement run --seq $SEQ)")
+        fix_run_pos = spine_run_text.find("FIX=$(npc fix run --seq $SEQ --round $N)")
+        assert impl_run_pos != -1 and fix_run_pos != -1
+
+        impl_error_check_pos = spine_run_text.find(
+            'IMPL_ERROR=$(printf \'%s\' "$IMPL" | jq -r \'.error // empty\')'
+        )
+        impl_ok_check_pos = spine_run_text.find(
+            "[ \"$(printf '%s' \"$IMPL\" | jq -r '.ok')\" = \"true\" ] || { 进入 Step 3d 决策点; }"
+        )
+        assert impl_error_check_pos != -1, "缺少 implement post-enter .error 结构化检查"
+        assert impl_run_pos < impl_error_check_pos < impl_ok_check_pos, (
+            ".error 检查必须夹在 `npc implement run` 调用与通用 .ok 检查之间"
+        )
+
+        # fix 侧：`.error` 检查嵌套在 `.ok != true` 判定内部（同一物理块内，二者
+        # 共用同一次 `npc fix run` 调用结果），但 MUST 在 `fixer-failed` 通用触发
+        # 之前完成分流判定——用 elif/else 结构互斥，budget_* 命中时绝不会同时
+        # 调用 fixer-failed。
+        fix_ok_check_pos = spine_run_text.find(
+            "if [ \"$(printf '%s' \"$FIX\" | jq -r '.ok')\" != \"true\" ]; then"
+        )
+        fix_error_check_pos = spine_run_text.find(
+            'FIX_ERROR=$(printf \'%s\' "$FIX" | jq -r \'.error // empty\')'
+        )
+        fix_fixer_failed_pos = spine_run_text.find(
+            '--trigger fixer-failed --seq $SEQ --apply', fix_ok_check_pos
+        )
+        assert fix_error_check_pos != -1, "缺少 fix post-enter .error 结构化检查"
+        assert fix_run_pos < fix_ok_check_pos < fix_error_check_pos < fix_fixer_failed_pos, (
+            ".error 检查必须在 .ok!=true 判定内部、且早于通用 fixer-failed 触发"
+        )
+
+        # 两处 .error 检查都必须分流到 budget-exhausted / budget-check-failed 专属
+        # trigger，而不是让 budget_exceeded/budget_check_failed 落入下方
+        # implementer-failed/fixer-failed 通用分支。
+        assert 'GATE_TRIGGER=budget-exhausted' in spine_run_text
+        assert 'GATE_TRIGGER=budget-check-failed' in spine_run_text
+        assert spine_run_text.count('"budget_exceeded"') >= 2
+        assert spine_run_text.count('"budget_check_failed"') >= 2
+
+    def test_spine_run_post_enter_budget_error_does_not_use_ask_user_question(
+        self, spine_run_text
+    ):
+        """budget-exhausted / budget-check-failed 是唯二不走标准 3d
+        AskUserQuestion 双档分叉的 trigger（design D-3/D9）；post-enter 新增的
+        两处插入点复用同一语义，交互档只落 needs-user-decision。"""
+        assert '"budget-exhausted-implement-post-enter"' in spine_run_text
+        assert '"budget-check-query-failed-implement-post-enter"' in spine_run_text
+        assert 'GATE_REASON="budget-exhausted-fix-r${N}-post-enter"' in spine_run_text
+        assert (
+            'GATE_REASON="budget-check-query-failed-fix-r${N}-post-enter"' in spine_run_text
+        )
+        # 交互档 MUST NOT 用 AskUserQuestion —— post-enter 门禁段落里不得出现
+        # AskUserQuestion 调用（同 6 处既有门禁插入点的既有约束，见 3d 表下方说明）。
+        impl_block_start = spine_run_text.find(
+            'IMPL_ERROR=$(printf \'%s\' "$IMPL" | jq -r \'.error // empty\')'
+        )
+        impl_block_end = spine_run_text.find(
+            "[ \"$(printf '%s' \"$IMPL\" | jq -r '.ok')\" = \"true\" ] || { 进入 Step 3d 决策点; }"
+        )
+        assert "AskUserQuestion" not in spine_run_text[impl_block_start:impl_block_end]
+
+        fix_block_start = spine_run_text.find(
+            "if [ \"$(printf '%s' \"$FIX\" | jq -r '.ok')\" != \"true\" ]; then"
+        )
+        fix_block_end = spine_run_text.find("\n  fi\n", fix_block_start)
+        assert fix_block_start != -1 and fix_block_end != -1
+        assert "AskUserQuestion" not in spine_run_text[fix_block_start:fix_block_end]
 
 
 # ============================================================
@@ -891,6 +1091,83 @@ class TestPostEnterBudgetGateBlocksRespawnAfterSettlement:
         assert ph["duration_ms"] is not None
         assert ph.get("reason") == "budget-exceeded-post-enter"
 
+    def test_post_enter_gate_block_emits_distinguishable_phase_start_gate_telemetry(
+        self, env_setup, capsys, make_args, monkeypatch
+    ):
+        """round-5 review 修复 F2：post-enter 门禁真正拦下一次 spawn/渲染时，
+        MUST 额外产出一条 ``checkpoint="phase-start-gate"`` 的 ``phase.budget_exceeded``
+        telemetry，与 ``_do_phase_exit`` 内置的 ``phase-exit-settlement`` 结算观测
+        明确区分——修复前，实际拦截只留下与"任意 phase 正常收尾时顺带观测一次"
+        完全相同形状的记录，reviewer 指出这会让"真实阻止 spawn 的门禁"在
+        可观测性上被误归类为纯观测。这里驱动真实 ``coder.run_fix`` 生产路径
+        （同 ``test_fix_respawn_blocked_after_settlement_pushes_cumulative_over_budget``
+        的复现前提），只多断言 telemetry 调用序列。"""
+        _bootstrap(env_setup, capsys, make_args, "cid-f2-gate-telemetry")
+
+        t0 = 1_700_000_000_000
+        huge_gap = 30 * 3600 * 1000
+        times = iter([t0, t0 + huge_gap, t0 + huge_gap])
+        monkeypatch.setattr(_io, "now_ms", lambda: next(times))
+
+        calls = []
+        monkeypatch.setattr(
+            _pipeline._telemetry,
+            "emit_budget_exceeded",
+            lambda **kw: calls.append(kw),
+        )
+
+        _pipeline._do_phase_enter(env_setup, 1, "fix-r1")
+        capsys.readouterr()
+        _agent.record_timeout(
+            _mk(env_setup, make_args, seq=1, phase="fix-r1", base=None, mult=None, max_sec=None)
+        )
+        capsys.readouterr()
+
+        result = _coder.run_fix(env_setup, 1, "cid-f2-gate-telemetry", 1)
+        assert result["ok"] is False
+        assert result.get("error") == "budget_exceeded"
+
+        checkpoints = [c["checkpoint"] for c in calls]
+        assert "phase-start-gate" in checkpoints, (
+            "post-enter 门禁实际拦截 MUST 产出 checkpoint=phase-start-gate 的 "
+            "phase.budget_exceeded 事件，不得只留下结算观测"
+        )
+        assert "phase-exit-settlement" in checkpoints, (
+            "_do_phase_exit 内置的结算观测仍应照常触发一次（不因新增的 gate 事件被替代）"
+        )
+        # 两个 checkpoint 必须可区分（不是同一条记录被计数两次）
+        assert checkpoints.count("phase-start-gate") == 1
+        assert checkpoints.count("phase-exit-settlement") == 1
+
+    def test_post_enter_gate_query_failed_does_not_emit_budget_exceeded_telemetry(
+        self, env_setup, capsys, make_args, monkeypatch
+    ):
+        """query_failed（门禁查询自身失败，非真超限）分支 MUST NOT 产出
+        ``phase.budget_exceeded`` telemetry——与 ``events.py::budget_check`` 对
+        查询失败同样不 emit 该事件的既有先例保持一致；查询失败的可观测性走
+        后续 ``npc auto-decide --trigger budget-check-failed`` 产生的
+        ``auto_decide.decision`` 事件，不重复建模。"""
+        _bootstrap(env_setup, capsys, make_args, "cid-f2-query-failed-telemetry")
+
+        calls = []
+        monkeypatch.setattr(
+            _pipeline._telemetry,
+            "emit_budget_exceeded",
+            lambda **kw: calls.append(kw),
+        )
+        # 让 _reconcile_and_check_budget_gate 内部查询自身失败（fail-closed）：
+        # load_config 抛异常 → query_failed=True。
+        monkeypatch.setattr(
+            _pipeline,
+            "load_config",
+            lambda repo_root, **kw: (_ for _ in ()).throw(_config.ConfigError("boom")),
+        )
+
+        result = _coder.run_implement(env_setup, 1, "cid-f2-query-failed-telemetry")
+        assert result["ok"] is False
+        assert result.get("error") == "budget_check_failed"
+        assert calls == [], "query_failed 分支不得产出 phase.budget_exceeded 事件"
+
 
 class TestFixInnerLoopConsecutiveTimeoutDurationAccounting:
     """round-3 review 迁移（原 round-2 fix F2 的落点搬迁，修复 review round-3 F2）：
@@ -1406,6 +1683,12 @@ class TestBudgetGateInlineBranchesRespectAbortAction:
 
     fix-loop 循环体顶部与循环体内 review 前这两处此前已通过 `FIX_EXHAUSTED` +
     post-loop ACTION 分发正确处理（见 TestFixExhaustedControlFlow），本轮不改动。
+
+    round-5 review 修复 F2 新增了第 5 处同构内联门禁插入点：`npc implement run`
+    post-enter（3a 段内，`.error` 分流路径）——同样是 budget-check-failed/
+    budget-exhausted 两条独立分支、各自检查 ACTION=abort，与既有 4 处严格同构
+    （`npc fix run` post-enter 复用的是 FIX_EXHAUSTED + post-loop 分发风格，不
+    新增内联 abort 检查，见 F2 相关测试）。
     """
 
     @pytest.fixture(autouse=True)
@@ -1419,20 +1702,20 @@ class TestBudgetGateInlineBranchesRespectAbortAction:
         )
         return spine_run.read_text(encoding="utf-8")
 
-    def test_four_inline_gates_check_action_abort_before_continue(self, spine_run_text):
-        """4 处内联门禁插入点（implement / review-r0 / archive / force-archive）
-        各自的 budget-check-failed 与 budget-exhausted 两条分支，都必须在
-        continue 到下一个 change 之前先检查 `$ACTION" = "abort"`。"""
+    def test_five_inline_gates_check_action_abort_before_continue(self, spine_run_text):
+        """5 处内联门禁插入点（implement 段首 / implement post-enter / review-r0 /
+        archive / force-archive）各自的 budget-check-failed 与 budget-exhausted
+        两条分支，都必须在 continue 到下一个 change 之前先检查 `$ACTION" = "abort"`。"""
         occurrences = spine_run_text.count('"$ACTION" = "abort"')
-        assert occurrences == 8, (
-            f"expected exactly 8 inline ACTION=abort checks "
-            f"(4 gates × {{budget-check-failed, budget-exhausted}} sub-branches), "
+        assert occurrences == 10, (
+            f"expected exactly 10 inline ACTION=abort checks "
+            f"(5 gates × {{budget-check-failed, budget-exhausted}} sub-branches), "
             f"got {occurrences} — an inline gate may be missing abort dispatch"
         )
 
     def test_abort_branch_routes_to_step4_not_continue(self, spine_run_text):
         """abort 分支的动作描述必须指向 Step 4 finalize，而不是"进入下一个 change"。"""
-        assert spine_run_text.count("跳至 Step 4 finalize") >= 8, (
+        assert spine_run_text.count("跳至 Step 4 finalize") >= 10, (
             "inline abort branches must explicitly route to Step 4 finalize, "
             "not silently fall through to 'next change'"
         )
