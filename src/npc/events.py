@@ -214,10 +214,20 @@ def budget_check(args: argparse.Namespace) -> None:
 
     # 校验通过后，scoped 内全部贡献值均合法；total_duration_ms 返回 None 仅代表
     # "范围内暂无任何已结束 phase"（如 implement 尚未开始时的首次查询），是合法初始态。
+    #
+    # round-7 review 修复 F3（design inversion）：门禁判定到此已经完全由 state
+    # 独立做出（`exceeded` 只依赖上面已校验过的累计值/预算值），下面的 telemetry
+    # 留痕 MUST 是纯粹的事后动作——旧代码把 `emit_budget_exceeded` 直接摆在这个
+    # try/except 保护范围之外，写入失败会让整条 CLI 调用未捕获地崩溃（非零退出、
+    # 无合法 JSON 输出），使 spine-run 六处 pre-enter 调用点把「已经查询成功、且
+    # 确实超限」误判为「查询失败」（`budget_check_failed`），错误地把 `budget-exhausted`
+    # 排除在系统性阻塞检测之外的语义给弄丢了。改用 `emit_budget_exceeded_safely`
+    # （best-effort，内部双层保护，见 telemetry.py）后，无论 telemetry 后端是否可用，
+    # 本函数都必须能把已经算出的 `ok=true`/`exceeded` 判定结果原样返回给调用方。
     cumulative_ms = _state.total_duration_ms(scoped) or 0
     exceeded = cumulative_ms >= budget_ms
     if exceeded:
-        _telemetry.emit_budget_exceeded(
+        _telemetry.emit_budget_exceeded_safely(
             proj_key=p.proj_key,
             canonical_proj_key=p.canonical_proj_key,
             run_ts=p.run_ts,

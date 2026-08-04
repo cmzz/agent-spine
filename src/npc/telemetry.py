@@ -152,9 +152,11 @@ EMIT_FIELD_CONTRACT: dict[str, frozenset[str]] = {
     # telemetry 调用失败"——门禁拦截效果本身不受影响（in-progress attempt 仍会被
     # 原子结清），但调用方 MUST 能从返回结果里区分出"这条 budget_exceeded 记录未必
     # 写入成功"，不得被误当作一次已完整观测的 budget-exhausted。
+    # round-7 review 修复 F1：cumulative_ms/budget_ms 为可选补充字段（可能为
+    # None——即便主记录写入失败也尽量携带累计值/预算值，便于事后排查）。
     "phase.budget_gate_telemetry_failed": frozenset({
         "proj_key", "canonical_proj_key", "run_ts", "change_seq", "change_id",
-        "phase", "error",
+        "phase", "error", "cumulative_ms", "budget_ms",
     }),
 }
 
@@ -1250,13 +1252,19 @@ def emit_budget_gate_telemetry_failed(
     change_id: str,
     phase: str,
     error: str,
+    cumulative_ms: int | None = None,
+    budget_ms: int | None = None,
 ) -> None:
-    """post-enter 门禁真实判定超限、但为其留痕的 ``phase.budget_exceeded``
-    (``checkpoint="phase-start-gate"``) 写入自身失败时的 best-effort 留痕（round-6
-    review 修复 F2）。``error`` 取异常类名，对齐既有
-    ``emit_budget_settlement_check_failed`` 的先例。调用方（
-    ``_reconcile_and_check_budget_gate``）MUST 双层保护本函数的调用——本函数自身
-    失败也 MUST NOT 反过来阻断门禁拦截效果。
+    """门禁（pre-enter/post-enter，二者共用）真实判定超限、但为其留痕的
+    ``phase.budget_exceeded`` (``checkpoint="phase-start-gate"``) 写入自身失败时的
+    best-effort 留痕（round-6 review 修复 F2；round-7 扩展为 pre-enter/post-enter
+    共用，见 :func:`emit_budget_exceeded_safely`）。``error`` 取异常类名，对齐既有
+    ``emit_budget_settlement_check_failed`` 的先例。``cumulative_ms``/``budget_ms``
+    为可选补充（round-7 review 修复 F1 的次要诉求：即便主记录写入失败，这条
+    fallback 留痕也尽量携带累计值/预算值，便于事后排查），默认 ``None`` 不影响
+    既有调用方。调用方 MUST 双层保护本函数的调用——本函数自身失败也 MUST NOT
+    反过来阻断门禁拦截效果或改变门禁已做出的放行/拦截判定（round-7 design
+    inversion：门禁正确性只依据 state，不依赖任何 telemetry 写入的成败）。
     """
     emit_event(
         {
@@ -1270,8 +1278,67 @@ def emit_budget_gate_telemetry_failed(
             "change_id": change_id,
             "phase": phase,
             "error": error,
+            "cumulative_ms": cumulative_ms,
+            "budget_ms": budget_ms,
         }
     )
+
+
+def emit_budget_exceeded_safely(
+    *,
+    proj_key: str,
+    canonical_proj_key: str | None = None,
+    run_ts: str | None,
+    change_seq: int | None,
+    change_id: str,
+    phase: str,
+    cumulative_ms: int,
+    budget_ms: int,
+    budget_hours: float,
+    checkpoint: str,
+) -> None:
+    """门禁已经依据 state 独立做出「超限」判定之后，为其留痕的唯一入口（change
+    change-wall-clock-budget，round-7 review 修复 F1/F3 的设计倒置）。
+
+    round-4~6 的反复修复把「门禁判定」与「telemetry 写入成败」耦合在一起，
+    导致 telemetry 失败被误报成查询失败（F3）、或制造出第三种游离在 spine-run
+    分发契约之外的错误类型（F2）、或双重失败时留下零可统计记录（F1）。round-7
+    的根因修复是方向性的：门禁判定 MUST 完全由 state 读取与校验决定，
+    完成判定后才调用本函数——本函数是纯粹的事后记录，其失败（包括双重失败）
+    MUST NOT 传播、MUST NOT 被调用方感知为一种需要单独处理的错误分支。调用方
+    （``events.py::budget_check`` 的 pre-enter 门禁、``pipeline.py::
+    _reconcile_and_check_budget_gate`` 的 post-enter 门禁）在调用本函数前必须已经
+    产出最终判定结果（如 CLI 的 ``exceeded`` 字段、返回体的 ``error`` 字段），
+    本函数的调用结果不得反过来改写那个判定。
+    """
+    try:
+        emit_budget_exceeded(
+            proj_key=proj_key,
+            canonical_proj_key=canonical_proj_key,
+            run_ts=run_ts,
+            change_seq=change_seq,
+            change_id=change_id,
+            phase=phase,
+            cumulative_ms=cumulative_ms,
+            budget_ms=budget_ms,
+            budget_hours=budget_hours,
+            checkpoint=checkpoint,
+        )
+    except Exception as exc:
+        try:
+            emit_budget_gate_telemetry_failed(
+                proj_key=proj_key,
+                canonical_proj_key=canonical_proj_key,
+                run_ts=run_ts,
+                change_seq=change_seq,
+                change_id=change_id,
+                phase=phase,
+                error=type(exc).__name__,
+                cumulative_ms=cumulative_ms,
+                budget_ms=budget_ms,
+            )
+        except Exception:
+            pass  # 双重失败：吞掉，本函数是纯事后记录，不得向上传播影响门禁判定
 
 
 def _build_pointer(**kwargs) -> dict | None:

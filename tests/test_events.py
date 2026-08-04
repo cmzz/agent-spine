@@ -172,6 +172,118 @@ def test_budget_check_over_budget_exceeded_and_emits_telemetry(
     assert captured["phase"] == "fix-r1"
 
 
+def test_budget_check_telemetry_failure_still_reports_exceeded_not_query_failed(
+    env_setup, capsys, make_args, monkeypatch
+):
+    """round-7 review 修复 F3（design inversion）：pre-enter 门禁（``npc phase
+    budget-check`` 的生产实现 ``events.budget_check``）判定超限所需的一切
+    （state 读取、``_scoped_valid_phases`` 校验、累计值/预算值换算）到写
+    telemetry 之前均已完成。旧代码把 ``_telemetry.emit_budget_exceeded(...)``
+    直接摆在覆盖 state 读取的 try/except 保护范围之外——写入失败会让整条 CLI
+    调用未捕获地崩溃，spine-run.md 六处 pre-enter 调用点（3a/3b 循环等）据此
+    把"已查询成功且确实超限"误判为"查询失败"（``budget_check_failed``），把
+    ``budget-exhausted`` 专属不进系统性阻塞检测的语义错误地丢掉。这里让
+    ``emit_budget_exceeded`` 真实抛出异常，驱动真实的 ``budget_check`` CLI
+    handler（不是 mock 掉判定逻辑本身），断言：
+    (a) 不再未捕获地崩溃——`SystemExit` 不会被抛出，进程按 exit 0 正常返回；
+    (b) 响应体仍是 ``{"ok": true, "exceeded": true, ...}``，携带正确的
+        ``cumulative_ms``/``budget_ms``，而不是 ``{"error": "budget_check_failed"}``；
+    (c) telemetry 仍 best-effort 尝试留一条可区分的 fallback 记录
+        （``emit_budget_gate_telemetry_failed``），但该记录成败不影响 (a)(b)。
+    """
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    over_budget_ms = int(8.0 * 3600 * 1000) + 1
+    _set_phases(
+        env_setup.state_json,
+        1,
+        {"implement": {"status": "done", "duration_ms": over_budget_ms}},
+    )
+
+    def _boom(**kw):
+        if kw.get("checkpoint") == "phase-start-gate":
+            raise RuntimeError("telemetry backend unavailable")
+
+    monkeypatch.setattr(_events._telemetry, "emit_budget_exceeded", _boom)
+
+    fallback_calls = []
+    monkeypatch.setattr(
+        _events._telemetry,
+        "emit_budget_gate_telemetry_failed",
+        lambda **kw: fallback_calls.append(kw),
+    )
+
+    # (a) 不得未捕获地崩溃：budget_check 正常返回（不抛 SystemExit），与既有
+    # 超限但 telemetry 正常时的行为完全一致。
+    _events.budget_check(make_args(seq=1, phase="fix-r1"))
+
+    # (b) 响应体仍是权威的 state 侧判定结果，不因 telemetry 失败被误报为
+    # budget_check_failed。
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload.get("error") is None
+    assert payload["ok"] is True
+    assert payload["exceeded"] is True
+    assert payload["cumulative_ms"] == over_budget_ms
+    assert payload["budget_ms"] == int(8.0 * 3600 * 1000)
+
+    # (c) best-effort fallback 记录仍应被尝试留痕。
+    assert len(fallback_calls) == 1
+    assert fallback_calls[0]["phase"] == "fix-r1"
+    assert fallback_calls[0]["error"] == "RuntimeError"
+
+
+def test_budget_check_telemetry_double_failure_still_reports_exceeded(
+    env_setup, capsys, make_args, monkeypatch
+):
+    """round-7 review 修复 F3 验收项：telemetry 完全不可用（主记录 + fallback
+    记录都抛错）时，pre-enter 门禁仍必须正确报出 ``exceeded=True``，不得崩溃、
+    不得误报为查询失败。"""
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    over_budget_ms = int(8.0 * 3600 * 1000) + 1
+    _set_phases(
+        env_setup.state_json,
+        1,
+        {"implement": {"status": "done", "duration_ms": over_budget_ms}},
+    )
+
+    def _boom(**kw):
+        if kw.get("checkpoint") == "phase-start-gate":
+            raise RuntimeError("telemetry backend unavailable")
+
+    monkeypatch.setattr(_events._telemetry, "emit_budget_exceeded", _boom)
+    monkeypatch.setattr(
+        _events._telemetry,
+        "emit_budget_gate_telemetry_failed",
+        lambda **kw: (_ for _ in ()).throw(RuntimeError("even the fallback record fails")),
+    )
+
+    _events.budget_check(make_args(seq=1, phase="fix-r1"))
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload.get("error") is None
+    assert payload["ok"] is True
+    assert payload["exceeded"] is True
+    assert payload["cumulative_ms"] == over_budget_ms
+
+
+def test_budget_check_data_corruption_still_converges_to_budget_check_failed_with_telemetry_intact(
+    env_setup, capsys, make_args
+):
+    """round-7 review 验收项对称面：state 侧数据本身校验失败（此处复用既有
+    ``duration_ms`` 缺失场景，同 ``test_budget_check_done_phase_missing_duration_ms_fails_closed``）
+    与 telemetry 完全无关，仍必须 fail-closed 收敛为 ``budget_check_failed``——
+    确认门禁的两类错误严格分别只来自 state 侧（不可读/字段非法 →
+    ``budget_check_failed``；可读且超限 → ``exceeded=True``），不会被 telemetry
+    侧的任何行为影响到这条边界（此处 telemetry 未被 monkeypatch，走真实
+    emit 实现，进一步确认该路径根本不会碰到 telemetry 层——超限判定尚未算出
+    就已经 fail-closed 短路）。"""
+    _bootstrap(env_setup, capsys, make_args, "add-foo")
+    _set_phases(env_setup.state_json, 1, {"implement": {"status": "done"}})
+    with pytest.raises(SystemExit):
+        _events.budget_check(make_args(seq=1, phase="fix-r1"))
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["error"] == "budget_check_failed"
+    assert payload["ok"] is False
+
+
 def test_budget_check_invalid_phase_rejected(env_setup, capsys, make_args):
     _bootstrap(env_setup, capsys, make_args, "add-foo")
     with pytest.raises(SystemExit):

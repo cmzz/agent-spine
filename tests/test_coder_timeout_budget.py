@@ -1294,23 +1294,29 @@ class TestPostEnterBudgetGateBlocksRespawnAfterSettlement:
         assert result.get("error") == "budget_check_failed"
         assert calls == [], "query_failed 分支不得产出 phase.budget_exceeded 事件"
 
-    def test_post_enter_gate_telemetry_failure_not_swallowed_as_success(
+    def test_post_enter_gate_telemetry_failure_still_converges_to_budget_exceeded(
         self, env_setup, capsys, make_args, monkeypatch
     ):
-        """round-6 review 修复 F2：post-enter 门禁已经真实判定超限，但
-        ``checkpoint="phase-start-gate"`` 的 ``emit_budget_exceeded`` 写入本身抛错时，
-        MUST NOT 被 ``except Exception: pass`` 静默吞掉再当作一次已完整观测的
-        ``budget_exceeded`` 收敛。这里驱动真实 ``coder.run_fix`` 生产路径（同
-        F1 post-enter 门禁复现前提：僵尸 attempt 结算滚存跨线），让
-        ``emit_budget_exceeded`` 真实抛出异常，断言：
+        """round-7 review 修复 F1/F2（design inversion）：post-enter 门禁的判定只
+        依据 state（已经在到达这里之前独立完成），``checkpoint="phase-start-gate"``
+        的 ``emit_budget_exceeded`` 写入本身抛错时 MUST NOT 改变已经做出的判定——
+        既不得静默升级为一个 spine-run.md 分发契约不认识的第三种 error 值
+        （round-6 曾引入 ``budget_exceeded_telemetry_failed``，但该值从未被
+        spine-run.md 的 ``GATE_TRIGGER``/``IMPL_ERROR``/``FIX_ERROR`` 分支识别，
+        真的产出就会落入下游 implementer-failed/fixer-failed 通用重试分支，等于
+        门禁被绕过——round-7 review F2 finding），也不得反过来被当作查询失败
+        （``budget_check_failed``，state 侧读取其实是成功的）。这里驱动真实
+        ``coder.run_fix`` 生产路径（同 F1 post-enter 门禁复现前提：僵尸 attempt
+        结算滚存跨线），让 ``emit_budget_exceeded`` 真实抛出异常，断言：
         (a) 门禁拦截效果不受影响——不启动 spawn、不返回可 spawn 的 deferred 指令，
             in-progress attempt 仍被原子结清；
-        (b) 返回体 ``error`` 字段与"已完整观测成功"的 ``budget_exceeded`` 可区分
-            （不得误报为已完整观测）；
-        (c) 留下规定的可区分失败痕迹（``emit_budget_gate_telemetry_failed`` 被调用，
-            而不是完全没有任何记录）。
+        (b) 返回体 ``error`` 字段收敛为 ``budget_exceeded``（与 spine-run.md 既有
+            两值分发契约一致，见 TestSpineRunSkillContract）；
+        (c) telemetry 仍 best-effort 尝试留一条可区分的 fallback 记录
+            （``emit_budget_gate_telemetry_failed``），但这条记录写成写不成都
+            MUST NOT 反过来影响 (a)(b)。
         """
-        _bootstrap(env_setup, capsys, make_args, "cid-f2-gate-telemetry-fails")
+        _bootstrap(env_setup, capsys, make_args, "cid-f1-gate-telemetry-fails")
 
         t0 = 1_700_000_000_000
         huge_gap = 30 * 3600 * 1000
@@ -1321,7 +1327,7 @@ class TestPostEnterBudgetGateBlocksRespawnAfterSettlement:
             if kw.get("checkpoint") == "phase-start-gate":
                 raise RuntimeError("telemetry backend unavailable")
             # phase-exit-settlement（_do_phase_exit 内置结算观测）照常放行，
-            # 不干扰这条与 F2 无关的既有路径。
+            # 不干扰这条与本 finding 无关的既有路径。
 
         monkeypatch.setattr(_pipeline._telemetry, "emit_budget_exceeded", _boom)
 
@@ -1339,7 +1345,7 @@ class TestPostEnterBudgetGateBlocksRespawnAfterSettlement:
         )
         capsys.readouterr()
 
-        result = _coder.run_fix(env_setup, 1, "cid-f2-gate-telemetry-fails", 1)
+        result = _coder.run_fix(env_setup, 1, "cid-f1-gate-telemetry-fails", 1)
 
         # (a) 门禁拦截效果不受影响：不启动 spawn，attempt 被原子结清。
         assert result["ok"] is False, "telemetry 写入失败 MUST NOT 放宽门禁拦截，仍不得放行 spawn"
@@ -1352,26 +1358,33 @@ class TestPostEnterBudgetGateBlocksRespawnAfterSettlement:
         assert ph["duration_ms"] is not None
         assert s["progress"][0]["status"] == "needs-user-decision"
 
-        # (b) 返回体 error 字段必须与"已完整观测成功"的 budget_exceeded 可区分。
-        assert result.get("error") == "budget_exceeded_telemetry_failed", (
-            "telemetry 写入失败的这次超限 MUST NOT 被误报为已完整观测的 budget_exceeded"
-        )
-        assert result.get("error") != "budget_exceeded"
+        # (b) 返回体 error 字段必须收敛为 budget_exceeded（state 侧判定的唯一真相，
+        # 不受 telemetry 写入成败影响；同时确认不是普通 fixer-failed 也不是
+        # budget_check_failed）。
+        assert result.get("error") == "budget_exceeded"
+        assert result.get("error") != "budget_check_failed"
 
-        # (c) 必须留下规定的可区分失败痕迹，不得完全静默。
+        # (c) best-effort fallback 记录仍应被尝试（写不成不影响 (a)(b)，但写得成
+        # 时不应完全静默）。
         assert len(failed_calls) == 1, (
             "phase-start-gate telemetry 写入失败 MUST best-effort 留一条可查的失败记录"
         )
         assert failed_calls[0]["phase"] == "fix-r1"
         assert failed_calls[0]["error"] == "RuntimeError"
 
-    def test_post_enter_gate_telemetry_double_failure_still_blocks_spawn(
+    def test_post_enter_gate_telemetry_double_failure_still_converges_to_budget_exceeded(
         self, env_setup, capsys, make_args, monkeypatch
     ):
-        """双重失败兜底：连留痕本身（``emit_budget_gate_telemetry_failed``）都失败时，
-        仍 MUST NOT 向上传播、MUST NOT 影响门禁拦截效果（同 D13 对结算检查双重失败
-        的既有先例，这里是门禁拦截侧的同构对称）。"""
-        _bootstrap(env_setup, capsys, make_args, "cid-f2-double-failure")
+        """round-7 review 修复 F1（design inversion 验收项）：telemetry 完全不可用
+        （主记录 + fallback 记录都抛错，即"所有 emit 都抛错"）时，门禁仍必须
+        正确拦截——不 spawn、in-progress attempt 原子结清、``error`` 收敛为
+        ``budget_exceeded``（不是 ``budget_check_failed``，也不是落入
+        fixer-failed 通用重试路径的普通 coder 失败）。旧代码（round-6）在这种
+        双重失败下把 ``error`` 改写为 ``budget_exceeded_telemetry_failed``——一个
+        spine-run.md 从未识别的第三态；round-7 的根因修复是让门禁判定完全脱钩于
+        telemetry 写入结果，因此这里即便双重失败，收敛值也必须与单次失败/telemetry
+        完全正常时完全一致。"""
+        _bootstrap(env_setup, capsys, make_args, "cid-f1-double-failure")
 
         t0 = 1_700_000_000_000
         huge_gap = 30 * 3600 * 1000
@@ -1396,14 +1409,20 @@ class TestPostEnterBudgetGateBlocksRespawnAfterSettlement:
         )
         capsys.readouterr()
 
-        result = _coder.run_fix(env_setup, 1, "cid-f2-double-failure", 1)
+        result = _coder.run_fix(env_setup, 1, "cid-f1-double-failure", 1)
 
         assert result["ok"] is False
-        assert result.get("error") == "budget_exceeded_telemetry_failed"
+        assert result.get("error") == "budget_exceeded", (
+            "telemetry 双重失败（完全不可用）时仍必须正确拦截并收敛为 budget_exceeded，"
+            "不得产出 spine-run.md 不识别的第三态，也不得误判为 budget_check_failed"
+        )
+        assert "deferred" not in result
+        assert "spawn_prompt" not in result
 
         s = json.loads(env_setup.state_json.read_text())
         ph = s["progress"][0]["phases"]["fix-r1"]
         assert ph["status"] == "failed", "双重 telemetry 失败仍不得让门禁拦截失效/attempt 悬挂"
+        assert s["progress"][0]["status"] == "needs-user-decision"
 
 
 class TestFixInnerLoopConsecutiveTimeoutDurationAccounting:
