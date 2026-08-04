@@ -10,7 +10,7 @@
 
 **Goals：**
 
-- 新增 per-change 累计墙钟预算查询命令 `npc phase budget-check --seq N --phase <name>`，累计口径复用 `progress[seq-1].phases` 现存 `duration_ms` 字段求和，不新建计时持久化落点。
+- 新增 per-change 累计墙钟预算查询命令 `npc phase budget-check --seq N --phase <name>`，累计口径复用 `progress[seq-1].phases` 既有的 phase 记录求和；权威公式为 `duration_ms + prior_attempts_duration_ms`（round-4 spec-fix 更正，修复 F1：`prior_attempts_duration_ms` 是 D10 新增的滚存字段，用于承载同名 phase 被重新进入时更早尝试已产生的时长——见下）。MUST NOT 新建独立的计时存储/文件（不新增 state 之外的另一套持久化落点），但会在 `progress[seq-1].phases` 既有的 phase 记录结构上**扩展**两个新增字段（`attempt`、`prior_attempts_duration_ms`，D10），用于承载"同名 phase 被重新进入"这一既有场景下此前已丢失的时长贡献；这是对既有持久化契约的扩展，不是"零持久化变更"，Impact/Migration 已列出（修复 F1，与 proposal.md 保持一致口径）。
 - 预算超限时：允许当前正在执行的 phase 跑完，下一个 phase MUST NOT 开始；`--auto` 档落 `skipped-auto`，交互档直接落 `needs-user-decision`（不经 `AskUserQuestion`）；两档均排除在跨 change 系统性阻塞检测之外。门禁覆盖**每一个** phase-start 事件（implement / review-r0 / 每轮 fix / 每轮 review / archive / force-archive 重试），不留空隙（见 D4，修复 F1）。
 - 门禁查询本身失败时（state 不可读、`--seq` 越界、预算配置加载失败、返回体缺字段或字段类型非法、**应计且已结束 phase 的 `duration_ms` 缺失/非数值/为负**）MUST fail-closed：不得放行下一 phase，且落盘与"真实超限"可区分的原因，不得误报为预算超限（见 D9，修复 F2；round-2 spec-fix 补充 duration_ms 异常一类，修复 F3）。查询失败是基础设施性异常，MUST 正常参与跨 change 系统性阻塞检测（连续触发可整体中止），与"预算确已超限"MUST 排除在系统性检测外的既有约定互不冲突（见 D9，round-2 spec-fix 明确该差异不是矛盾）。
 - 预算耗尽必须可观察：新增独立 telemetry 事件 + 复用 `auto_decide.decision` 事件；`state` 中可查（`progress[seq-1].reason` 携带 `budget-exhausted-*` 字符串；查询失败携带 `budget-check-query-failed-*` 字符串）。
@@ -31,7 +31,7 @@
 
 **本次答案：不是。** spine 仍然是人驾驭的 skill，人（编排者 + 用户）随时可以打断、查看 `npc status`、手动 `Ctrl-C`。加这根硬轨的理由不是"要把 spine 变成无人值守系统所以需要更多机器闸门"，而是一个更朴素的可观察性缺口：**今天没有任何机制在一个 change 跑到 109.7 小时时喊停，而人在长时运行（尤其是 `--auto` 档 fire-and-forget、或交互档但人没有全程盯屏）中也看不见这个累计值**——`npc telemetry` 是事后聚合工具，要等到一次 run 彻底结束、或者人主动去跑它，才会暴露"这个 change 已经吃掉一整天"这件事；在 run 进行中，`state.md` 只逐 phase 展示、不做跨 phase 累计门禁判断，人没有一个"该收手了"的确定性信号。
 
-这与不变量 3 的"笼子最小化"并不矛盾：本 change 不是给系统加一层新的自主决策能力（不判断"要不要继续"，只判断"是否该把决定权交还给人"），且严格通过 D-2 的裁决把复杂度压到最低——不联动既有 timeout-budget、不引入新持久化字段、只在既有数据（`progress[seq-1].phases`）上加一次运行中的读取+比较。这正是"用最简单的确定性门达成目标"的笼子最小化实践，而不是照搬 aidevos 式的重机器。
+这与不变量 3 的"笼子最小化"并不矛盾：本 change 不是给系统加一层新的自主决策能力（不判断"要不要继续"，只判断"是否该把决定权交还给人"），且严格通过 D-2 的裁决把复杂度压到最低——不联动既有 timeout-budget、不新建独立的计时存储/文件，只在既有数据落点（`progress[seq-1].phases`）上加一次运行中的读取+比较；D10 为了不丢失同名 phase 重复尝试的时长而在这一既有落点上扩展了两个新增字段（`attempt`/`prior_attempts_duration_ms`，round-4 spec-fix 更正表述，修复 F1），这仍是"只用一个既有数据源、不新建第二套账本"，与笼子最小化不矛盾——扩展既有结构的两个字段，比另建一套独立持久化机制复杂度低得多。这正是"用最简单的确定性门达成目标"的笼子最小化实践，而不是照搬 aidevos 式的重机器。
 
 ## Pattern Mapping
 
@@ -63,6 +63,8 @@
 MUST NOT 与既有单次 agent `timeout-budget` 机制联动、MUST NOT 把剩余累计预算折算成本次 spawn 的 timeout 上限。理由：那样做需要在两个层级的预算之间建立耦合，复杂度远高于收益；而按不变量 3「笼子最小化」，能用最简单的确定性门达成目标就不该上复杂机制。
 
 代价必须显式写清楚：最坏情况为「预算耗尽点 + 一个完整 phase」。以 implement p95 = 14303s（4 小时）计，8 小时预算的最坏墙钟约 12-13 小时。相对于现状 109.7 小时，这个近似度足够；design.md MUST 把该最坏值与「为什么接受」写成 Open Risk，MUST NOT 隐去。
+
+> **round-4 spec-fix 更正说明（修复 F5，不改写上方历史决策原文，仅附加更正）**：上文"以 p95 估算最坏 12-13 小时"的推导是编排者当时的错误——p95 是一个分位数，不是确定性上界，仍有约 5% 的 phase 比它更长，从 p95 不能推出任何"最坏情况"的确定性结论。本段保留原始交互记录用于追溯，但其"12-13 小时"数值**不再是本 change 的权威表述**；权威的最坏墙钟表述改为下方「Open Risk」一节，改用既有 `npc agent timeout-budget` 机制的确定性参数（而非任何观测分位数）推导。
 
 #### D-3 — 两档都停，只是落点不同
 
@@ -320,7 +322,7 @@ if trigger == "budget-exhausted":
 {"name": "budget-check-failed", "kind": "auto_decide.decision", "trigger": "budget-check-failed", "has_data": True},
 ```
 
-前两条对齐既有 `agent-timeout-exhausted` 等 `auto_decide.decision` 系列笼子的登记形态（Analog D），前者只在 `--auto` 档触发时计数；后者独立统计"检测到超限"这一事实本身，不受运行档位影响。第三条（D9，修复 F2）单独统计"auto 档因门禁查询失败而 skip 了几次"——与 `budget-exhausted` 分属不同 `_CAGE_DEFS` 条目，避免"查询失败"被误计入"真实超限"的统计口径。三个笼子分别回答三个不同问题："auto 档因预算被 skip 了几次"、"这个仓库到底有多少次真正撞到过预算上限"、"auto 档因门禁查询本身失败而 skip 了几次（基础设施健康度信号）"。
+前两条对齐既有 `agent-timeout-exhausted` 等 `auto_decide.decision` 系列笼子的登记形态（Analog D），前者只在 `--auto` 档触发时计数；后者独立统计"检测到超限"这一事实本身，不受运行档位影响。第三条（D9，修复 F2）单独统计"auto 档因门禁查询失败而 skip 了几次"——与 `budget-exhausted` 分属不同 `_CAGE_DEFS` 条目，避免"查询失败"被误计入"真实超限"的统计口径。第四条（`budget-settlement-check-failed`，D13，round-4 spec-fix 新增，修复 F8）单独统计"结算观测自身失败了几次"——与前三条均不同：它既不是"预算超限"也不是"门禁查询失败"，而是"纯观测检查本身出了问题"这一独立的基础设施健康度信号。四个笼子分别回答四个不同问题："auto 档因预算被 skip 了几次"、"这个仓库到底有多少次真正撞到过预算上限"、"auto 档因门禁查询本身失败而 skip 了几次（基础设施健康度信号）"、"结算观测本身失败了几次（同为基础设施健康度信号，但不影响任何 phase 的推进）"。
 
 state 侧可查性：交互档的 `needs-user-decision` 状态与 `reason="budget-exhausted-<phase>"` 直接落在 `progress[seq-1]`（既有字段，`npc state get`/`state.md` 可查，Analog E）；auto 档的 `skipped-auto` 状态与 `skipped_reason="budget-exhausted"` 同理。两档均不需要新增 state 字段。
 
@@ -455,46 +457,52 @@ def _do_phase_exit(p, seq, phase, *, status, extra=None, progress_updates=None):
     ...
     _state.update_state(p.state_json, p.state_md, mutate)
     ...
-    # 结算观测（round-3 spec-fix 新增，修复 F2）：纯观测，不得影响本次 phase-exit 的既有
-    # 返回值/副作用；任何异常均吞掉、不向上传播（观测检查本身失败 MUST NOT 让一个已经
-    # 成功落盘的 phase-exit 报错）。不调用 auto-decide、不改 progress.status，只在检测到
-    # 超限时 emit telemetry。
-    try:
-        _emit_budget_settlement_observation(p, seq, phase, captured["change_id"])
-    except Exception:
-        pass
+    # 结算观测（round-3 spec-fix 新增，修复 F2；round-4 spec-fix 更新，修复 F8）：纯观测，
+    # 不得影响本次 phase-exit 的既有返回值/副作用（不向上传播异常、不改变返回体）。不调用
+    # auto-decide、不改 progress.status。但结算检查自身失败 MUST NOT 完全静默——见 D13。
+    _run_budget_settlement_observation_safely(p, seq, phase, captured["change_id"])
     return {"duration_ms": duration_ms, ...}
-
-
-def _emit_budget_settlement_observation(p, seq, phase, change_id) -> None:
-    """读一次当前累计（复用 D10 的合并求和逻辑），超限则 emit 与门禁路径同 kind
-    但 checkpoint 字段不同的 telemetry 事件。不做任何 fail-closed 校验——数据异常时
-    静默跳过（观测缺失好过让一次已完成的 phase-exit 因观测失败而报错）；这与门禁路径的
-    fail-closed（数据异常时必须拒绝放行）刻意不同：门禁在"是否允许继续推进"上必须保守，
-    观测检查只是锦上添花的可见性，不能反过来变成新的失败点。
-    """
-    state = _state.read_state(p.state_json)
-    entry = state["progress"][seq - 1]
-    phases = entry.get("phases") or {}
-    scoped = _events._scoped_valid_phases(phases)  # 沿用 D10 合并逻辑；异常由外层 catch
-    cumulative_ms = _state.total_duration_ms(scoped) or 0
-    cfg = load_config(p.repo_root)
-    budget_ms = int(cfg.coder.wall_clock_budget_hours * 3600 * 1000)
-    if cumulative_ms >= budget_ms:
-        _telemetry.emit_budget_exceeded(
-            proj_key=p.proj_key, canonical_proj_key=p.canonical_proj_key,
-            run_ts=p.run_ts, change_seq=seq, change_id=change_id,
-            phase=phase, cumulative_ms=cumulative_ms, budget_ms=budget_ms,
-            budget_hours=cfg.coder.wall_clock_budget_hours,
-            checkpoint="phase-exit-settlement",
-        )
 ```
+
+`_emit_budget_settlement_observation(...)` 本体（读取累计、比较预算、超限则 `emit_budget_exceeded(..., checkpoint="phase-exit-settlement")`）与 round-3 版本一致，不重复列出；**其调用方式由 round-4 spec-fix 的 D13 更新**（原 `try: ... except Exception: pass` 的双层安全包裹改为 `_run_budget_settlement_observation_safely`，见 D13——原地内联的裸 `except Exception: pass` 被该函数取代，语义变化仅限于"失败时是否留痕"，纯观测边界与失败不阻断的承诺不变）。
 
 `events.py::budget_check()`（D3 门禁路径）的既有 `emit_budget_exceeded(...)` 调用同步新增 `checkpoint="phase-start-gate"` 字面量参数——两条调用路径均**硬编码**各自的 `checkpoint` 值，不经任何 CLI 参数传入，因此不构成"新增 CLI 参数"（`npc phase budget-check` 的命令行接口本身零改动，`--seq`/`--phase` 两个既有必填参数不变）。`telemetry.py::EMIT_FIELD_CONTRACT["phase.budget_exceeded"]` 新增 `checkpoint` 字段（取值域 `{"phase-start-gate", "phase-exit-settlement"}`，见 D6），消费方（人工排查、telemetry 统计）据此字段区分"这条超限记录是否对应一次真实的门禁拦截"，满足"观测事件与门禁事件 MUST 可区分"的裁决要求。
 
+**state 侧边界（round-5 spec-fix 新增，修复 F1）**：`_emit_budget_settlement_observation(...)` 只调用 `emit_budget_exceeded(..., checkpoint="phase-exit-settlement")`，MUST NOT 调用任何 `_state.update_state`/`state.set_progress` 类写入——即它不写 `progress[seq-1].reason` 或任何收敛性状态字段。这不是遗漏，而是 spec.md「预算耗尽必须可观察」Requirement round-5 拆分后的直接要求：telemetry 通道无条件留痕，state 收敛性 reason 字段仅在门禁（D3/D4，`phase-start-gate` checkpoint）实际阻止推进时才写入。因此"archive 跨线后成功归档"这一路径下，该 change 的 `progress[seq-1].status`/`reason` 保持其原有的归档终态，不会因结算观测检测到超限而被追加或覆盖任何"预算超限"相关的 reason 字符串；这次超限事件的唯一可查落点是 telemetry 的 `phase.budget_exceeded` 事件（`checkpoint="phase-exit-settlement"`）。
+
+### D13 — 结算检查自身失败时的可观察性（修复 F8，round-4 spec-fix 新增）
+
+**问题**：D11 原实现把 `_emit_budget_settlement_observation(...)` 的全部异常用裸 `except Exception: pass` 吞掉——但"预算耗尽必须可观察"这条 Requirement 本身没有对"结算检查自身失败"这一场景留出例外：若 `_emit_budget_settlement_observation` 内部的 `read_state`/`load_config`/`_scoped_valid_phases` 抛出异常（state 损坏、配置非法、`BudgetCheckDataError`），当前实现的行为是"既不产生超限记录、也不产生任何失败记录"——观测检查本身的失败变得不可见，这与它本要保证的可观察性直接冲突（语义评审 F8 指出的矛盾）。
+
+**修复**：结算检查自身失败时，系统 MUST best-effort 留下至少一条可查的失败记录（telemetry）——telemetry 通道可用时 MUST 留痕；但这条"失败记录本身的写入"MUST NOT 反过来影响 `_do_phase_exit` 的既有返回值/副作用，即便留痕本身也失败（telemetry 通道不可用），也 MUST NOT 让该失败向上传播（round-5 spec-fix 更正措辞为 best-effort，修复 F2：此前"MUST 留下至少一条可查的失败记录"是无条件表述，但留痕依赖的通道本身也可能失败，双重失败时可观察性如实降级为无记录，见下方「Open Risk」新增条目，不为此新增独立可靠回退落点）。用双层 `try/except` 达成"至少尽力留痕，但留痕本身也不能变成新的失败点"：
+
+```python
+def _run_budget_settlement_observation_safely(p, seq, phase, change_id) -> None:
+    """结算观测的唯一调用入口（round-4 spec-fix 新增，修复 F8）。纯观测边界不变：
+    MUST NOT 阻断已完成的 phase-exit、MUST NOT 触发 auto-decide/收敛、MUST NOT 向
+    _do_phase_exit 传播任何异常。但检测本身失败时 MUST 留一条可查的失败记录，
+    不得完全静默——该记录的写入失败同样 MUST NOT 传播（双层保护）。
+    """
+    try:
+        _emit_budget_settlement_observation(p, seq, phase, change_id)
+    except Exception as exc:
+        try:
+            _telemetry.emit_budget_settlement_check_failed(
+                proj_key=p.proj_key, canonical_proj_key=p.canonical_proj_key,
+                run_ts=p.run_ts, change_seq=seq, change_id=change_id,
+                phase=phase, error=type(exc).__name__,
+            )
+        except Exception:
+            pass  # 留痕本身失败：吞掉，不得让这一层失败反过来影响 phase-exit
+```
+
+`telemetry.py::EMIT_FIELD_CONTRACT` 新增 `"phase.budget_settlement_check_failed"`：`{proj_key, canonical_proj_key, run_ts, change_seq, change_id, phase, error}`（`error` 字段取异常类名，不携带异常消息全文——对齐既有 `merge_state_error` 的 `error` 字段先例，避免把可能包含路径/配置细节的异常消息原文落进 telemetry）。`_CAGE_DEFS` 新增第四条：`{"name": "budget-settlement-check-failed", "kind": "phase.budget_settlement_check_failed", "trigger": None, "has_data": True}`——独立统计"结算观测本身失败了几次"，与"真实超限"（`wall-clock-budget-exceeded`）、"门禁查询失败"（`budget-check-failed`）分属不同笼子，互不污染。
+
+**为什么不算破坏"纯观测"边界**：`phase.budget_settlement_check_failed` 事件的产生**不**改变 `progress[seq-1].status`、**不**调用 `auto_decide`、**不**影响 `_do_phase_exit` 的返回值——它只是让"结算检查失败"这一事实本身变得可查（`npc telemetry cages`/事件流），与 D11 原本"纯观测、失败不阻断"的定位完全一致，只是把"完全静默"改为"记录后仍不阻断"。这与门禁路径（D9）的 fail-closed 刻意不同：门禁失败必须拒绝放行（阻断推进），结算检查失败只需要"被看见"，不需要"阻断"——F8 指出的矛盾正是"必须可观察"与"完全静默"之间的冲突，不是"必须可观察"与"不得阻断"之间的冲突，因此修复只需要补一条记录，不需要引入任何新的收敛逻辑。
+
 **为什么放在 `_do_phase_exit` 而非在 spine-run.md 的 6 个门禁插入点旁再手工加观测调用**：`_do_phase_exit` 是全部四类 in-scope phase（含每一轮 review-rN、每一轮 fix-rN 的退出点——D4 的 6 处门禁只覆盖各自的"下一个 phase 启动前"，粒度是"即将启动"而非"每一个已结束"）的唯一收口点，天然、无遗漏地覆盖"每一个已结束 phase"，不需要编排者（spine-run.md）逐一手工插入、不会因为下一次改动 spine-run.md 而被遗漏——比在 bash 脚本里再手工加对称的观测调用更不容易复发"漏插入点"类问题（这正是 F1 在 round-1/round-2 中反复出现的模式：新增调用点被遗漏)。因此本轮修复 **不需要对 `plugins/agent-spine/commands/spine-run.md` 做任何改动** 即可满足 F2；6 处既有门禁调用点（D4）保持不变。
 
-**失败静默的边界**：`_emit_budget_settlement_observation` 内部任何异常（state 不可读、config 非法、`BudgetCheckDataError`）均在 `_do_phase_exit` 处被 `except Exception: pass` 吞掉——这是刻意设计，不是掩盖 bug：结算观测是可见性增强，不是安全门；`_do_phase_exit` 的核心职责（落盘 phase-exit 结果）已经在此之前完成，MUST NOT 因为一次观测性质的额外调用失败而让整个 phase-exit 操作报错、进而级联影响调用方（`record_implement`/`record_fix`/`run_archive`）的返回值。真正的安全门（fail-closed）仍然只存在于 D9 描述的门禁路径。
+**失败静默的边界**（round-5 spec-fix 更新，修复 F2：删除与 D13 矛盾的过期描述——此前表述称异常"均在 `_do_phase_exit` 处被 `except Exception: pass` 吞掉"，未提及 D13 引入的留痕尝试，与本节上方"MUST best-effort 留痕"的新流程不一致）：`_emit_budget_settlement_observation` 内部任何异常（state 不可读、config 非法、`BudgetCheckDataError`）均由 `_run_budget_settlement_observation_safely`（本节）先尝试通过 `emit_budget_settlement_check_failed` 留痕（best-effort）；若这条留痕本身也失败，则在内层 `except Exception: pass` 处被吞掉，不向 `_do_phase_exit` 传播。无论是否成功留痕，均 MUST NOT 让异常反过来影响 `_do_phase_exit` 的既有返回值/副作用——这是刻意设计，不是掩盖 bug：结算观测是可见性增强，不是安全门；`_do_phase_exit` 的核心职责（落盘 phase-exit 结果）已经在此之前完成，MUST NOT 因为一次观测性质的额外调用失败（或该失败的留痕动作本身再次失败）而让整个 phase-exit 操作报错、进而级联影响调用方（`record_implement`/`record_fix`/`run_archive`）的返回值。真正的安全门（fail-closed）仍然只存在于 D9 描述的门禁路径。双重失败（结算检查失败 + 留痕也失败）时，本次事件的可观察性降级为"无记录"，这是一个已知、如实记录的 Open Risk（见下方「Open Risk」一节新增条目），MUST NOT 为这一纯观测路径新增独立的可靠回退持久化机制——那会引入新的持久化落点与新的失败面，与本 change「笼子最小化」的定位不符。
 
 ### D12 — `_is_systemic_block` 占比规则排除 budget-exhausted（修复 F3，round-3 spec-fix 新增）
 
@@ -535,17 +543,32 @@ def _is_systemic_block(progress: list[dict], trigger: str) -> bool:
 
 ## Open Risk（MUST NOT 隐去）
 
-**最坏墙钟 = 预算耗尽点 + 一个完整 phase。** 以 implement p95 = 14303s（约 4 小时）估算，8 小时预算下单个 change 的最坏实际墙钟约为 **12-13 小时**（预算判定在 phase 边界发生，若预算恰好在一个长 phase 刚开始时仍处于"未超限"状态、该 phase 内部又跑满 p95 时长，该 phase 仍会跑完）。此估算在本轮修复后**如实成立**——D4 已把门禁扩到全部 6 处 phase-start 事件（含循环体内 fix 之后的 review、force-archive 重试），不再有"预算耗尽后仍可能额外跑完一整个 fix+review 对"的缺口（F1 修复前该缺口曾使最坏墙钟实际可达"+ 两个完整 phase"，见 D4 顶部的修复说明）。
+**round-4 spec-fix 重写（修复 F5）**：此前版本用 implement p95 = 14303s 估算"最坏约 12-13 小时"，这是把一个分位数误当成确定性上界——p95 意味着仍有约 5% 的 phase 比它更长，从观测分位数推不出任何有限的最坏情况保证。本节改为**只从既有确定性机制的参数推导**，不再使用任何观测分位数冒充上界。
 
-**为什么接受这个代价而不追加复杂度去掐断它**（D-2 已裁决，此处重申其权衡）：
+**逐 phase 类型核验既有机制能否给出确定性上界**（D-2 只裁决"不掐断正在运行的 phase"，不改变各 phase 类型已有的机制性约束；本节只是引用既有参数做分析，不产生任何新的代码耦合，见下方「与 D-2 的边界」）：
 
-1. 相对现状最长 109.7 小时的长尾，12-13 小时的近似上界已经把最坏情况压缩到约 1/9，收益已经充分兑现（proposal 动机数据估算按 8 小时封顶回算可省约 47% 计算时间）。
-2. 要把最坏情况进一步压到"恰好 8 小时"，需要把剩余预算折算成本次 spawn 的 timeout 上限，这意味着单次 agent `timeout-budget` 与累计墙钟预算两个层级必须互相感知——这是 D-2 明确否决的耦合，复杂度收益比不划算。
-3. 本设计从一开始就没有承诺"精确 8 小时截止"，而是"足够近似、足够简单、足够可观察"——这与 8 小时本身也只是一个软阈值（非法规硬限）的定位一致；D4 修复后达成的是"门禁覆盖无遗漏"，不是"精确截止"，二者不矛盾。
+1. **implement / fix-rN（agent 派发，经 `npc agent timeout-budget`）**：单次 agent 调用的 timeout 渐进退避为 `min(1800 × 1.2^r, 3600)`（`r` = 第几次重试，0-based），最多 5 次尝试（`r=0..4`）后 `exhausted=true`、不再重派、转 auto-decide 收敛。5 次尝试的 timeout 依次为 1800s / 2160s / 2592s / 3110s / 3600s，**总和 = 13262s ≈ 3.68 小时**——这是 spine-run.md 把该值作为 `Agent ... timeout=$TIMEOUT_SEC` 传给 Task 工具、由工具本身强制执行超时的既有机制（3a/3b 段既有代码，非本 change 新增），因此单个 implement 或单个 fix-rN 这一个 phase 名，在其被判定 `exhausted` 之前，agent 执行时间存在一个约 3.68 小时的确定性机制上界。
+2. **review-rN（codex 派发，经 `portable-timeout` 子进程包裹）**：`npc review run` 的 `--timeout`（默认 900s）与 `--retries`（默认 1，即 `attempts = retries + 1 = 2` 次尝试）由 `_portable_timeout_bin` 强制 kill 子进程（`src/npc/pipeline.py`），默认配置下单个 review-rN 的最坏耗时 ≈ 2 × 900s = 1800s ≈ 0.5 小时；这两个参数是项目可配置的既有 CLI 默认值，非本 change 新增。
+3. **archive**：`run_archive`（`src/npc/pipeline.py`）内的 `git`/`openspec` 子进程调用（如 `_git_head`）通过 `subprocess.run` 执行，**未配置 timeout 参数**——现有基础设施不提供强制 kill archive 阶段的机制。archive 是确定性本地命令（无 LLM 参与），历史数据中未观测到 archive 是墙钟长尾的来源（长尾三个 change 全部来自 implement + fix，见 proposal 动机数据；archive 的既有问题是 20.4% 失败率，不是耗时，且失败率处理是本 change 明确的 Non-Goal），但**本 change 无法从既有机制里为 archive 阶段推出一个有限的确定性上界**。
+
+**结论（如实陈述，MUST NOT 用观测分位数冒充）**：
+
+- implement/fix-rN 单个 phase 名的 agent 执行时间存在机制性上界 ≈ 3.68 小时（该上界来自既有 `timeout-budget` 机制，非本 change 引入）；review-rN 单个 phase 存在机制性上界 ≈ 0.5 小时（默认配置）。
+- archive 阶段**不存在**由既有基础设施强制执行的确定性上界。
+- 因此：**本 change 不对"一个完整 change 的最坏总墙钟"提供一个有限的、确定性的硬上界**——D-2 裁决的"预算耗尽点 + 一个完整 phase"这一收敛点，对 implement/fix-rN/review-rN 三类 phase 而言有一个可推导的机制性上限（约 0.5～3.68 小时的追加时间，取决于耗尽点恰好落在哪类 phase），但若耗尽点恰好落在 archive 执行期间，追加时间在理论上无限（尽管历史数据中从未观测到 archive 本身构成墙钟风险）。可测试的保证仅限于 D4 已兑现的"检测到超限后不再启动下一个尚未开始的 phase"这一门禁本身（spec.md「累计墙钟预算门禁只作用于 phase 之间」Requirement 的既有 Scenario），不延伸为任何总墙钟的数值承诺。
+
+**与 D-2 的边界（避免被误判为违反 D-2）**：D-2 禁止的是在**代码层**把剩余累计预算折算进某次 spawn 的 timeout 上限、从而在运行时把两个预算层级耦合起来。本节只是在**设计文档层**引用 `timeout-budget`/`portable-timeout` 两个既有机制已经公开的参数，做一次静态、事后的分析性推导，不产生任何新的代码依赖、不修改任一机制的实现或调用方式——D3/D4/D9-D12 的实现均未读取或引用 `agent.py::timeout_budget`/`record_timeout` 的任何字段或函数（tasks.md 13.5/13.6 已有确定性核验）。分析引用与代码耦合是两回事，此处只做前者。
+
+**为什么接受"不提供总墙钟硬上界"这一现状**（D-2 已裁决"不掐断正在运行的 phase"，此处补充这一现状本身可接受的理由）：
+
+1. 相对现状最长 109.7 小时的长尾，即便没有一个可数值化的硬上界，门禁本身（D4 覆盖全部 6 处 phase-start、D11 覆盖全部 phase-exit 结算观测）已经把"预算耗尽后还能继续吃掉任意数量下一个 phase"的缺口彻底堵上——每一次预算耗尽最多只能再"搭便车"一个已经在执行的 phase，不会像现状一样反复吃掉 20+ 个后续 phase。
+2. 要把 archive 也纳入有限上界，需要给 `run_archive` 的子进程调用新增 timeout 机制——这是与本 change 主题（累计墙钟门禁）正交的独立工程量，且历史数据未显示 archive 是耗时风险来源，追加这一工程量不划算，留给未来若有数据支撑再单独立项。
+3. 要把剩余最坏时间进一步压到"恰好 8 小时"，需要把剩余累计预算折算成本次 spawn 的 timeout 上限，这意味着单次 agent `timeout-budget` 与累计墙钟预算两个层级必须互相感知——这是 D-2 明确否决的耦合，复杂度收益比不划算。
+4. 本设计从一开始就没有承诺"精确 8 小时截止"，而是"足够简单、足够可观察、把无限长尾变成有限次数的门禁拦截"——这与 8 小时本身也只是一个软阈值（非法规硬限）的定位一致。
 
 ## Migration Plan
 
-1. 全部为新增字段/新增 CLI 子命令/新增 trigger/新增 telemetry kind，`plan-state.json` 的 `schema_version` 不变——包括 round-3 spec-fix 新增的 `phases[phase].attempt`/`phases[phase].prior_attempts_duration_ms`（D10，修复 F1）与 `phase.budget_exceeded` 事件新增的 `checkpoint` 字段（D11，修复 F2）：均是在既有结构上新增字段，不改变既有字段的类型或含义，历史记录缺失这些字段时按 D10/D11 描述的默认值（`prior_attempts_duration_ms=0`）兼容读取，无需回填迁移脚本。
+1. 全部为新增字段/新增 CLI 子命令/新增 trigger/新增 telemetry kind，`plan-state.json` 的 `schema_version` 不变——包括 round-3 spec-fix 新增的 `phases[phase].attempt`/`phases[phase].prior_attempts_duration_ms`（D10，修复 F1）、`phase.budget_exceeded` 事件新增的 `checkpoint` 字段（D11，修复 F2）、round-4 spec-fix 新增的 `phase.budget_settlement_check_failed` telemetry kind（D13，修复 F8）：均是在既有结构上新增字段/新增 kind，不改变既有字段的类型或含义，历史记录缺失这些字段时按 D10/D11 描述的默认值（`prior_attempts_duration_ms=0`）兼容读取，无需回填迁移脚本。
 2. `[coder].wall_clock_budget_hours` 未配置时默认 8.0，历史项目级 TOML 文件无需任何改动即可继续工作。
 3. `category_recurrence_after_sweep_claim` 历史 telemetry 事件（已落盘的 jsonl 行）不做任何清理或迁移——它们是 append-only 历史记录，`_CAGE_DEFS` 本就未登记该 kind（不参与 `npc telemetry cages` 统计），移除 `EMIT_FIELD_CONTRACT` 登记只影响**未来**的结构不变量测试（`tests/test_structural_invariants.py` 只扫描当前代码里的 `emit_event(...)` 调用点字面量，不回溯历史文件），历史文件保持原样、不引发任何读取错误（消费方对未知字段/未知 kind 均是宽松读取）。
 4. 回滚：移除本 change 的全部增量代码即可；`wall_clock_budget_hours` 配置项即使残留在某项目的 TOML 文件里，对不认识它的旧版本 `load_config` 也无影响（`coder_raw.get(...)` 式解析对多余键宽松忽略）。
@@ -553,13 +576,19 @@ def _is_systemic_block(progress: list[dict], trigger: str) -> bool:
 ## Risks / Trade-offs
 
 - **[8 小时是否适合所有 change]** 中位数 change 仅 0.6 小时，8 小时预算对绝大多数 change 是形同虚设的软兜底，不影响日常使用；仅在异常长尾场景生效，符合"不打扰健康路径"的设计目标。
-- **[phase 边界判定仍有约 4 小时（p95）的量化误差]** 门禁已覆盖全部 6 处 phase-start 事件（D4，修复 F1，不再有"跳过某个调用点"的缺口），但判定本身仍只发生在 phase 边界，不掐断正在执行的 phase（D-2 裁决）——已在 Open Risk 一节显式量化（最坏约 12-13 小时）并接受，不重复展开。
+- **[phase 边界判定后仍可能追加一个完整 phase 的耗时，且该追加量并非对所有 phase 类型都有确定性上界]** 门禁已覆盖全部 6 处 phase-start 事件（D4，修复 F1，不再有"跳过某个调用点"的缺口），但判定本身仍只发生在 phase 边界，不掐断正在执行的 phase（D-2 裁决）——implement/fix-rN/review-rN 三类 phase 的追加耗时有既有机制给出的机制性上界（约 0.5～3.68 小时，round-4 spec-fix 更正，修复 F5），archive 无既有机制上界（理论无限，但历史数据未显示其为耗时风险）；已在 Open Risk 一节详细展开，不重复。
 - **[门禁查询失败与真实超限依赖两条独立的 reason 前缀区分]** `budget-check-failed`（查询失败）与 `budget-exhausted`（真实超限）落盘的 reason 字符串前缀不同（D9，修复 F2），消费方（人工排查、telemetry 统计）必须按前缀区分，不能只看"该 change 被 skip 了"就假定是预算超限——这是本 change 引入的一个新的、需要消费方知晓的约定，已通过 D9 的字符串前缀设计与两个独立 `_CAGE_DEFS`/trigger 降低误读风险。
 - **[`--phase` 参数依赖调用方正确传入]** `budget-check` 的 `--phase` 仅用于 reason 字符串与 telemetry 上下文，不参与累计值计算本身（D3），即使调用方传错 phase 名（只要满足 `VALID_PHASE_RE` 格式即可通过校验），也只影响可观测性文案的准确度，不影响判定正确性——真正的判定完全基于该 change 已落盘的全部 `phases` 求和。
 - **[拆除 `category_recurrence` 后损失了什么]** 明确损失："自报之后又复现"这一具体信号不再被检测、不再强制升级 fix prompt 格式、`unsubstantiated` verdict 不再出现在 spec-report。用户已在 proposal 动机数据中给出复发率数据支撑此判断（856 次/14 天复发，信号本身不可信）；`category_streaks`（连续 streak）机制仍然覆盖"同一 category 反复出现"这一更粗粒度但更可信（不依赖自报，直接读 review 结果）的信号，不是完全裸奔。
+- **[state 收敛性 reason 与 telemetry 可观察性职责分离，二者语义不完全等价]**（round-5 spec-fix 新增，修复 F1）"跨线但已顺利归档/已因其它原因收敛"的 change，其运行状态（`progress[seq-1].reason`）中不会出现"预算超限"这一原因标识，只有 telemetry 事件（`phase.budget_exceeded`, `checkpoint="phase-exit-settlement"`）可查——只查 state 的人工排查路径会漏看这类"未阻断推进的超限"，必须同时查 telemetry 才能获得完整图景。这是刻意裁决而非疏漏：state 的收敛性 reason 字段本质是"这个 change 为什么停在这里"的解释，若结算观测（未阻断任何推进）也写入该字段，会让 state 出现"标注了超限原因但 change 其实正常收敛完成"的自相矛盾记录，比"两个通道各自忠实反映各自事实"更容易误导人工排查。
+- **[结算检查失败 + 留痕通道自身也失败时，该次事件完全不可观察]**（round-5 spec-fix 新增，修复 F2）结算检查是纯观测路径，其失败留痕（`emit_budget_settlement_check_failed`）依赖与其它 telemetry 事件相同的底层写入机制；若该机制本身在这一刻不可用（如磁盘/日志基础设施故障），则这次"结算检查失败"事件本身也不会留下任何记录——可观察性从"best-effort 留痕"进一步降级为"完全无记录"。这一情形被判定可接受、不追加独立可靠回退落点，理由：(a) 结算检查本身就是"预算耗尽必须可观察"的加固措施，不是安全门，其失败不影响任何 phase 的实际推进结果；(b) 触发条件是两个独立故障同时发生（结算检查本身失败 + telemetry 写入本身也失败），概率远低于任一单独故障；(c) 为一个纯观测路径的双重失败新增第二套持久化机制，与本 change「笼子最小化」的定位相悖，且会引入新的持久化落点与新的失败面，成本明显高于收益。
 
 ## Open Questions
 
 无。六条关键裁决已在 Pattern Mapping 段落记录并在 Decisions D1-D8 中兑现；D9 为 round-1 spec-fix 新增（修复 F2），不改变原六条用户裁决，只是把 D3 已经隐含的"查询失败必须保守停止"（Context 一节已提及）落实为可测试契约。round-2 spec-fix 在 D2/D3/D9 补充了范围过滤与合法性校验细节（修复 F3）、在 spec.md 与 D9 中显式区分"预算耗尽"与"门禁查询失败"两类触发在系统性阻塞检测中的不同参与方式（修复 F2）、在 `spec-report` capability 新增 MODIFIED delta 收窄自报核验 verdict 取值域（修复 F1）——三处均是对既有裁决的精确化与一致性收敛，不引入新的用户裁决点，不扩大范围。
 
 round-3 spec-fix 新增 D10（修复 F1：同名 phase 重复尝试的持久化契约扩展，`attempt`/`prior_attempts_duration_ms` 字段）、D11（修复 F2：`_do_phase_exit` 内置纯观测结算检查，覆盖终末 phase 跨线后无下一 phase 供门禁检测的缺口，采纳编排者裁决第一个选项）、D12（修复 F3：`_is_systemic_block` 占比规则排除 budget-exhausted）——三者均是对既有裁决（D-2/D-4/预算耗尽必须可观察/预算耗尽不计入系统性阻塞判定）在更细粒度场景下的精确化落实，不引入新的用户裁决点，不与既有 D1-D9 冲突，且严格遵守范围纪律：不与单次 agent timeout-budget 耦合（D10 只调整 `_do_phase_enter`/`budget-check` 内部字段，不触碰 `agent.py`）、不为 spec 侧 phase 新建计时落点（D10/D11 均只作用于 `progress[seq-1].phases` 覆盖的四类既有 in-scope phase）、不新增 CLI 参数（D11 的 `checkpoint` 字段由代码路径硬编码，不经任何新增或既有 CLI flag 传入）、不扩到 `max_rounds`/`verify-tests-rerun`/telemetry cages 观测偏差/archive 失败率。
+
+round-4 spec-fix：无新增 Decision 编号变化 D-2/D-4 之外的用户裁决点，仅做四处精确化收敛——(a) 统一"不新建持久化落点"的表述口径为"不新建独立计时存储，但扩展既有 phase 记录的 attempt/prior_attempts_duration_ms 字段"（Goals 一节与不变量 3 自问一节，修复 F1，与 proposal.md Impact 保持一致）；(b) tasks.md 2b.4 修正为"历史格式记录被重新进入时，旧记录的 duration_ms 仍必须滚入 prior_attempts_duration_ms，不得整体归零"（修复 F2）；(c) tasks.md 3.13/3.14 显式区分终态集合（`done`/`failed`）与在途集合，新增 `status=failed` 缺 `duration_ms` 必须报错的测试任务（修复 F3）；(d) Open Risk 一节整段重写，弃用 p95 分位数推导，改用 `timeout-budget`/`portable-timeout` 两个既有机制的确定性参数推导（implement/fix-rN ≈3.68h、review-rN ≈0.5h 的机制性上界），并如实声明 archive 无既有机制上界、本 change 不提供总墙钟硬上界（修复 F5）；(e) 新增 D13，结算检查自身失败时新增 `phase.budget_settlement_check_failed` telemetry 事件留痕，不再完全静默，但保持纯观测边界不变（修复 F8）。均是对既有裁决表述精确度的收敛，不改变任何 D-1~D-6 的实质裁决。
+
+round-5 spec-fix（编排者裁决消解 F1/F2 两条矛盾，无新增 Decision 编号变化 D-2/D-4 之外的用户裁决点）：(a) 重写 spec.md「预算耗尽必须可观察」Requirement，把可观察性拆分为两条职责分离的通道——telemetry 通道无条件覆盖全部跨线情形，state 收敛性 reason 字段仅在门禁实际阻止推进时才写入，消解此前"无条件 state 可查"与"结算检查纯观测不触发状态收敛"的直接冲突（修复 F1）；D11 补充"state 侧边界"段落与两条 Scenario 显式声明跨线但已归档/已因它因收敛的 change 不在 state 里留下预算超限 reason；(b) 把结算检查失败的留痕义务由无条件 MUST 改为 best-effort（telemetry 通道可用时 MUST 留痕），新增"结算检查失败 + 留痕也失败"的双重失败 Scenario 与对应 Open Risk 条目，如实声明此时可观察性降级为无记录，且明确 MUST NOT 为此新增独立可靠回退落点（修复 F2）；(c) 删除 D13 末尾与新流程矛盾的过期"裸吞异常"描述，改为反映 best-effort 留痕的实际行为。

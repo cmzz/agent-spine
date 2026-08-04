@@ -62,8 +62,9 @@ $ rg -n "VALID_TRIGGERS = \{|^RETRY_TRIGGERS|^SYSTEMIC_" src/npc/auto_decide.py
 - [ ] 3.10（round-1 spec-fix 新增，修复 F2）新增失败测试：`load_config` 因 `wall_clock_budget_hours` 非法值抛出 `ConfigError` 时，`budget_check` 让该异常正常向上传播（不吞掉、不静默回落默认值、不产出任何判定结果），退出码非 0
 - [ ] 3.11（round-1 spec-fix 新增，修复 F2）人工核对/新增失败测试：`budget_check` 的 JSON 输出恒含 `.ok` 字段且 `.exceeded` 字段类型恒为 boolean（成功路径下），使 D9 的调用方三层校验（exit code / `.ok` / `.exceeded` 类型）在正常路径下必然通过、不误伤
 - [ ] 3.12（round-2 spec-fix 新增，修复 F3）新增失败测试：`phases` 中存在不属于 `implement|archive|review-rN|fix-rN` 四类范围的键（如伪造的 spec 侧 phase 名）时，`_scoped_valid_phases`/`budget_check` 不因其存在而报错，且其 `duration_ms` 不计入 `cumulative_ms`（即使该值本身合法且很大）
-- [ ] 3.13（round-2 spec-fix 新增，修复 F3）新增失败测试：范围内某已标记 `status=done` 的 phase 缺少 `duration_ms` 字段时，`budget_check` 抛出 `BudgetCheckDataError`（退出码非 0），不产出任何 `{ok:true,...}` 判定结果
-- [ ] 3.14（round-2 spec-fix 新增，修复 F3）新增失败测试：范围内某 phase 的 `duration_ms` 为字符串/布尔/负数时，`budget_check` 同样抛出 `BudgetCheckDataError`；未完成（无 `status=done`）phase 的 `duration_ms` 为 `None` 时不视为异常（正常在途状态，不抛错）
+- [ ] 3.13（round-2 spec-fix 新增；round-4 spec-fix 明确终态集合，修复 F3）**终态集合 MUST 唯一定义为 `{"done", "failed"}`，在途集合为其补集（即非 `done` 且非 `failed` 的一切取值，含 `status` 缺失）**——`_scoped_valid_phases` 的 `status_done`/`status` 判定 MUST 以此为唯一依据，不得只用 `status == "done"` 近似"已结束"。新增失败测试：范围内某已标记 `status=done` 的 phase 缺少 `duration_ms` 字段时，`budget_check` 抛出 `BudgetCheckDataError`（退出码非 0），不产出任何 `{ok:true,...}` 判定结果
+- [ ] 3.13b（round-4 spec-fix 新增，修复 F3：`status=failed` 与 `status=done` 同属终态，此前只有 3.13 覆盖 `done`，未覆盖 `failed`，语义评审指出合理实现可能因此把损坏的 `failed` 记录误当在途记录放行）新增失败测试：范围内某已标记 `status=failed` 的 phase 缺少 `duration_ms` 字段时，`budget_check` 同样抛出 `BudgetCheckDataError`（与 3.13 的 `status=done` 场景同构、同等严格，不因终态类型不同而有差异对待）
+- [ ] 3.14（round-2 spec-fix 新增；round-4 spec-fix 收紧"未完成"定义，修复 F3）新增失败测试：范围内某 phase 的 `duration_ms` 为字符串/布尔/负数时（无论其 `status` 是 `done` 还是 `failed`），`budget_check` 同样抛出 `BudgetCheckDataError`；只有 `status` 严格属于在途集合（即既非 `"done"` 也非 `"failed"`，含 `status` 字段缺失的情形）的 phase，其 `duration_ms` 为 `None` 时才不视为异常（正常在途状态，不抛错）——`status=failed` 且 `duration_ms=None` MUST 抛错，不得被当作"未完成"放行（与 3.13b 是同一约束的互补验证角度）
 - [ ] 3.15（round-2 spec-fix 新增，修复 F3）新增失败测试：范围内全部 phase 均合法但为空（如 implement 首次查询前）时，`cumulative_ms == 0`，不误判为异常
 - [ ] 3.16（round-3 spec-fix 新增，修复 F1）新增失败测试：`_scoped_valid_phases` 对某 phase 名同时具有 `duration_ms` 与 `prior_attempts_duration_ms` 的记录，返回的合并贡献值等于两者之和（验证 D10 合并求和逻辑接入 budget-check 读取侧）
 - [ ] 3.17（round-3 spec-fix 新增，修复 F1）新增失败测试：`prior_attempts_duration_ms` 为负数/字符串/布尔时，`budget_check` 抛出 `BudgetCheckDataError`（与 `duration_ms` 非法校验同构，同样 fail-closed）
@@ -74,7 +75,8 @@ $ rg -n "VALID_TRIGGERS = \{|^RETRY_TRIGGERS|^SYSTEMIC_" src/npc/auto_decide.py
 - [ ] 2b.1 新增失败测试（`tests/test_pipeline.py`）：某 phase 名首次进入时，`phases[phase]["attempt"] == 1` 且 `phases[phase]["prior_attempts_duration_ms"] == 0`
 - [ ] 2b.2 新增失败测试：某 phase 名第一次尝试以 `status=failed` 结束（有 `duration_ms`）后被重新进入（同名再次 `_do_phase_enter`），新记录 `attempt == 2` 且 `prior_attempts_duration_ms` 等于第一次尝试的 `duration_ms`
 - [ ] 2b.3 新增失败测试：连续三次进入同名 phase（前两次均已结束），第三次记录的 `prior_attempts_duration_ms` 等于前两次 `duration_ms` 之和（验证滚存逐次累加，不只保留最近一次）
-- [ ] 2b.4 新增失败测试：历史记录（无 `attempt`/`prior_attempts_duration_ms` 字段，模拟本 change 上线前落盘的旧数据）被重新进入时，新记录按 `prior_attempts_duration_ms=0` 处理（不因缺字段报错，向后兼容）
+- [ ] 2b.4（round-4 spec-fix 更正，修复 F2：原表述"新记录按 prior_attempts_duration_ms=0 处理"与 D10 代码实际行为矛盾——旧记录自身的 `duration_ms` 仍必须被滚入，不能整体归零）新增失败测试：历史记录（无 `attempt`/`prior_attempts_duration_ms` 字段，模拟本 change 上线前落盘的旧数据，但已有 `duration_ms`）被重新进入时，新记录 `attempt == 2` 且 `prior_attempts_duration_ms` 等于旧记录的 `duration_ms`（旧记录缺失的 `prior_attempts_duration_ms` 字段本身按 0 处理，即"此前无更早滚存"，但旧记录**这一次**已经产生的 `duration_ms` 仍必须被滚入新记录，不得丢弃）；本保证从本 change 启用后前瞻生效——升级前已经被覆盖、且本身就不可恢复的更早尝试（即再往前一层、已经不在任何现存记录里的尝试）不在保证范围内
+- [ ] 2b.4b（round-4 spec-fix 新增，修复 F2）新增失败测试：历史记录（无 `attempt`/`prior_attempts_duration_ms` 字段，且本身也没有 `duration_ms`，即模拟一个从未真正结束过的旧格式在途记录）被重新进入时，新记录 `prior_attempts_duration_ms == 0`（没有可滚存的已结束时长，这才是"归零"合法适用的唯一情形，与 2b.4 的"已结束旧记录必须滚入"场景区分开）
 - [ ] 2b.5 落地 `pipeline.py::_do_phase_enter` 滚存逻辑（design D10）
 - [ ] 2b.6 运行 `tests/test_pipeline.py` 全量确认通过
 
@@ -95,9 +97,21 @@ $ rg -n "VALID_TRIGGERS = \{|^RETRY_TRIGGERS|^SYSTEMIC_" src/npc/auto_decide.py
 - [ ] 4b.4 新增失败测试：`_do_phase_exit(..., status="failed")` 同样触发结算观测（验证覆盖失败收敛路径，不只是成功路径）
 - [ ] 4b.5 新增失败测试：结算观测内部查询失败（如 `load_config` 抛 `ConfigError`、或 `BudgetCheckDataError`）时，`_do_phase_exit` 本身仍正常返回既有返回值（`duration_ms` 等），不因观测失败而抛出异常或改变返回体
 - [ ] 4b.6 新增失败测试：累计未超限时，`_do_phase_exit` 不触发任何 `phase.budget_exceeded` emit
-- [ ] 4b.7 落地 `pipeline.py::_emit_budget_settlement_observation` 与 `_do_phase_exit` 内的 `try/except Exception: pass` 包裹调用（design D11）
+- [ ] 4b.7（round-4 spec-fix 更新，修复 F8：原 `try/except Exception: pass` 裸吞异常改为调用 `_run_budget_settlement_observation_safely`，见 4c 节）落地 `pipeline.py::_emit_budget_settlement_observation` 与 `_do_phase_exit` 内对 `_run_budget_settlement_observation_safely` 的调用（design D11/D13）
 - [ ] 4b.8 运行 `tests/test_pipeline.py`/`tests/test_telemetry*.py` 全量确认通过
-- [ ] 4b.9 人工核对：`plugins/agent-spine/commands/spine-run.md` 本轮**不需要任何改动**即可满足 F2（结算观测完全落在 `_do_phase_exit` 内部，design D11 已论证），确认既有 6 处门禁调用点（D4）保持不变
+- [ ] 4b.9 人工核对：`plugins/agent-spine/commands/spine-run.md` 本轮**不需要任何改动**即可满足 F2/F8（结算观测完全落在 `_do_phase_exit` 内部，design D11/D13 已论证），确认既有 6 处门禁调用点（D4）保持不变
+
+## 4c.（round-4 spec-fix 新增，修复 F8）结算检查自身失败时的可观察性（D13）
+
+- [ ] 4c.1 新增失败测试（`tests/test_telemetry.py`）：`emit_budget_settlement_check_failed(...)` 产出的事件含 `EMIT_FIELD_CONTRACT["phase.budget_settlement_check_failed"]` 要求的全部字段（`proj_key`/`canonical_proj_key`/`run_ts`/`change_seq`/`change_id`/`phase`/`error`）
+- [ ] 4c.2 落地 `EMIT_FIELD_CONTRACT["phase.budget_settlement_check_failed"]` 与 `telemetry.py::emit_budget_settlement_check_failed(...)`（design D13）
+- [ ] 4c.3 落地 `_CAGE_DEFS` 新增第四条：`budget-settlement-check-failed`（kind=`phase.budget_settlement_check_failed`）
+- [ ] 4c.4 落地 `pipeline.py::_run_budget_settlement_observation_safely(p, seq, phase, change_id)`（design D13）：内层 `try/except` 调用 `_emit_budget_settlement_observation`，捕获异常后调用 `emit_budget_settlement_check_failed(..., error=type(exc).__name__)`；外层再包一层 `try/except Exception: pass`，确保"留痕本身失败"也不传播
+- [ ] 4c.5 新增失败测试（`tests/test_pipeline.py`）：`_emit_budget_settlement_observation` 内部抛出异常（如 `monkeypatch` 让 `load_config` 抛 `ConfigError`）时，`_run_budget_settlement_observation_safely` 调用 `emit_budget_settlement_check_failed(...)` 恰好一次，且不向调用方传播任何异常
+- [ ] 4c.6 新增失败测试：`_do_phase_exit` 在结算观测失败时仍正常返回既有返回值（`duration_ms` 等），不因结算检查失败或其留痕调用失败而抛出异常或改变返回体（覆盖"留痕本身也失败"的双重失败场景，如 `emit_budget_settlement_check_failed` 本身也抛异常）
+- [ ] 4c.7 新增失败测试：结算观测成功（无论超限与否）时，`emit_budget_settlement_check_failed` 不被调用（正常路径与失败留痕路径互斥）
+- [ ] 4c.8 新增失败测试（`tests/test_telemetry.py` 或 cage 专属测试）：`npc telemetry cages` 正确统计 `budget-settlement-check-failed` 笼子，且与 `wall-clock-budget-exceeded`/`budget-check-failed`/`budget-exhausted` 三者互不污染（同一批数据里四者各自独立计数）
+- [ ] 4c.9 运行 `tests/test_pipeline.py`/`tests/test_telemetry*.py` 全量确认通过
 
 ## 5. `auto_decide.py`：新增 `budget-exhausted` trigger（D5）
 
@@ -170,7 +184,7 @@ $ rg -n "VALID_TRIGGERS = \{|^RETRY_TRIGGERS|^SYSTEMIC_" src/npc/auto_decide.py
 
 ## 12. spec delta：`wall-clock-budget-gate`（新能力） + `coder-category-streak-sweep`（修订） + `spec-report`（修订）
 
-- [ ] 12.1 撰写 `openspec/changes/change-wall-clock-budget/specs/wall-clock-budget-gate/spec.md`（`## ADDED Requirements`）——**已在 spec write 轮完成，round-1 spec-fix 补充"门禁查询失败时 fail-closed"Requirement，round-2 spec-fix 补充范围外 phase 键过滤 Scenario、duration_ms 异常 Scenario、查询失败与系统性阻塞检测交互的 Scenario（修复 F2/F3），round-3 spec-fix 新增"同名 phase 重复尝试各自计入累计"Requirement（修复 F1）、"预算耗尽必须可观察"Requirement 补充结算观测条款与 archive 跨线两个 Scenario（修复 F2）、"预算耗尽不计入跨 change 系统性阻塞判定"Requirement 明确排除适用于全部检测维度并补占比 Scenario（修复 F3）——均已在本轮完成**
+- [ ] 12.1 撰写 `openspec/changes/change-wall-clock-budget/specs/wall-clock-budget-gate/spec.md`（`## ADDED Requirements`）——**已在 spec write 轮完成，round-1 spec-fix 补充"门禁查询失败时 fail-closed"Requirement，round-2 spec-fix 补充范围外 phase 键过滤 Scenario、duration_ms 异常 Scenario、查询失败与系统性阻塞检测交互的 Scenario（修复 F2/F3），round-3 spec-fix 新增"同名 phase 重复尝试各自计入累计"Requirement（修复 F1）、"预算耗尽必须可观察"Requirement 补充结算观测条款与 archive 跨线两个 Scenario（修复 F2）、"预算耗尽不计入跨 change 系统性阻塞判定"Requirement 明确排除适用于全部检测维度并补占比 Scenario（修复 F3），round-4 spec-fix 在"预算耗尽必须可观察"Requirement 补充"结算检查自身失败时仍留下可查记录（不完全静默，但不阻断/不触发收敛）"条款与对应 Scenario（修复 F8），round-5 spec-fix 把"预算耗尽必须可观察"Requirement 重写为 telemetry 通道（无条件）与 state 收敛性 reason 字段（仅门禁实际阻止推进时写入）两条职责分离的通道，并把结算检查失败的留痕义务改为 best-effort、新增双重失败 Scenario（修复 F1/F2）——均已在本轮完成**
 - [ ] 12.2 撰写 `openspec/changes/change-wall-clock-budget/specs/coder-category-streak-sweep/spec.md`（`## MODIFIED Requirements` 1 条 + `## REMOVED Requirements` 2 条）——**已在 spec write 轮完成**
 - [ ] 12.3（round-2 spec-fix 新增，修复 F1）撰写 `openspec/changes/change-wall-clock-budget/specs/spec-report/spec.md`（`## MODIFIED Requirements`，收窄"自报核验（确定性）"Requirement 的 `categories_scanned` verdict 取值域为 `ok`/`warn`/`unverifiable`，移除 `unsubstantiated` 现场重算分支及其 Scenario）；`proposal.md` 的 `Modified Capabilities` 同步新增 `spec-report` 一条
 - [ ] 12.4 运行 `openspec validate change-wall-clock-budget --type change --strict`，确认新增/修订 capability（含新增的 `spec-report` MODIFIED delta）均被正确识别、无重复/矛盾 Requirement 校验错误
@@ -183,3 +197,4 @@ $ rg -n "VALID_TRIGGERS = \{|^RETRY_TRIGGERS|^SYSTEMIC_" src/npc/auto_decide.py
 - [ ] 13.4 `rg -n "recurred_categories|recurred_category_names|category_recurrence_after_sweep_claim|emit_category_recurrence"` 全仓扫描，确认零残留（除本 change 自身的 openspec 文档引用）
 - [ ] 13.5 确认改动范围仅限本 tasks.md 列出的 `src/npc/*.py`、对应 `tests/test_*.py`、`plugins/agent-spine/commands/spine-run.md`（`git status`/`git diff --stat` 自检），未触及 `src/npc/agent.py` 的 `timeout_budget`/`record_timeout` 函数体本身（只在 D8 涉及的 fixer prompt 渲染调用点做了参数删减）、未新增任何 CLI 参数、未写入 `openspec/project.md`
 - [ ] 13.6（round-3 spec-fix 新增，修复 F1/F2/F3）确认 `plugins/agent-spine/commands/spine-run.md` 相对 round-2 spec-fix 交付版本**无新增改动**（D11 已论证结算观测完全落在 `_do_phase_exit` 内部、不需要编排文档改动）；`_do_phase_enter`/`_do_phase_exit`/`_is_systemic_block` 三处内部改动（D10/D11/D12）均未新增 CLI 参数、未与 `src/npc/agent.py` 的单次 agent timeout-budget 耦合、未新建任何 spec 侧 phase 计时落点
+- [ ] 13.7（round-4 spec-fix 新增，修复 F8）确认 `plugins/agent-spine/commands/spine-run.md` 相对 round-3 spec-fix 交付版本**无新增改动**（D13 的 `_run_budget_settlement_observation_safely`/`emit_budget_settlement_check_failed` 完全落在 `pipeline.py`/`telemetry.py` 内部，同 D11 论证）；确认新增的 `phase.budget_settlement_check_failed` telemetry kind 与 `budget-settlement-check-failed` 笼子未引入任何 CLI 参数、未与 `src/npc/agent.py` 耦合、未新建 spec 侧 phase 计时落点

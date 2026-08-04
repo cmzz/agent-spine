@@ -106,9 +106,24 @@
 
 ### Requirement: 预算耗尽必须可观察
 
-预算超限发生时，系统 MUST 产生一条可被独立查询/统计消费的确定性记录，且该 change 当前的状态与超限原因 MUST 可通过对运行状态的常规查询获得，不依赖任何自然语言自述。
+预算超限的可观察性由两条职责分离的通道分别兑现，MUST NOT 混为一谈（round-5 spec-fix 重写，修复 F1：此前"状态与原因 MUST 可通过运行状态查询获得"是无条件表述，与终末 phase 跨线后结算检查必须保持纯观测、不触发任何状态收敛的约束直接冲突——若结算检查发现超限却又要求 state 可查到该原因，结算检查事实上就变成了会改写收敛性状态的动作，不再是"纯观测"）：
 
-为使该可观察性在"超限恰好发生在终末 phase 执行期间、之后不再存在下一个尚未开始的 phase 供门禁检测"的情形下依然成立（round-3 spec-fix 新增，修复 F2），系统 MUST 在**每一个已结束的 phase（含终末 archive，无论该 phase 是成功完成还是以失败收敛）之后**，额外执行一次仅用于观测的结算检查：检查发现累计已超限时，MUST 产生一条与门禁触发的超限记录同类但可区分的记录。该结算检查 MUST 是纯观测——MUST NOT 阻断已经完成的 phase、MUST NOT 回滚已产生的归档结果、MUST NOT 触发 auto-decide 收敛或任何状态收敛；是否触发收敛仍只由下一个 phase 启动前的门禁检测决定（上方 Requirement 不变）。结算检查产生的记录与门禁检测产生的记录 MUST 可区分（不同 reason 或不同字段），不得让"跨线但已顺利收尾"的事件被误统计为"被门禁拦下"。
+- **telemetry 通道（无条件、覆盖全部跨线情形）**：预算超限发生时，无论是门禁（下一 phase 启动前）拦下推进，还是终末 phase 跨线后的结算检查检测到超限（含跨线后顺利归档、跨线后以其它原因失败收敛两种情形），系统 MUST 产生一条可被独立查询/统计消费的确定性记录，不依赖任何自然语言自述。这是"预算耗尽必须可观察"这一诉求的真正落点，MUST 无例外。
+- **state 收敛性 reason 字段（有条件、仅在门禁实际阻止推进时）**：仅当累计墙钟预算门禁实际阻止了该 change 进入下一个尚未开始的 phase 时，系统 MUST 在该 change 的运行状态中写入可识别为"墙钟预算超限"的原因标识，可通过对运行状态的常规查询获得。结算检查（纯观测，不阻断已完成的 phase、不触发任何状态收敛）MUST NOT 写入该字段——结算检查即使检测到超限，只要它没有实际阻止任何 phase 的启动（例如 archive 已顺利归档、或该 change 已因与预算无关的原因收敛为其它终态），state 中就不会出现"预算超限"的收敛性 reason；此时该次超限的可观察性完全由上方 telemetry 通道承担，"跨线但已完成归档"的 change 在其运行状态里保持不带预算超限 reason 的既有终态，不冒充一次未曾发生的收敛动作。
+
+为使 telemetry 通道的可观察性在"超限恰好发生在终末 phase 执行期间、之后不再存在下一个尚未开始的 phase 供门禁检测"的情形下依然成立（round-3 spec-fix 新增，修复 F2），系统 MUST 在**每一个已结束的 phase（含终末 archive，无论该 phase 是成功完成还是以失败收敛）之后**，额外执行一次仅用于观测的结算检查：检查发现累计已超限时，MUST 产生一条与门禁触发的超限记录同类但可区分的记录。该结算检查 MUST 是纯观测——MUST NOT 阻断已经完成的 phase、MUST NOT 回滚已产生的归档结果、MUST NOT 触发 auto-decide 收敛或任何状态收敛（含不得写入上方"state 收敛性 reason 字段"）；是否触发状态收敛仍只由下一个 phase 启动前的门禁检测决定（上方 Requirement 不变）。结算检查产生的记录与门禁检测产生的记录 MUST 可区分（不同 reason 或不同字段），不得让"跨线但已顺利收尾"的事件被误统计为"被门禁拦下"。
+
+结算检查自身也可能失败（如运行状态不可读、预算配置加载失败）——此时系统的留痕义务是 **best-effort**（round-5 spec-fix 更正，修复 F2：此前"MUST 产生至少一条记录"是无条件承诺，但留痕所依赖的 telemetry 通道自身也可能失败，无条件承诺无法兑现）：telemetry 通道可用时，系统 MUST 产生至少一条可被独立查询/统计消费的确定性记录，标识"本次结算检查未能成功判定"这一事实本身；该记录 MUST 与"检测到超限"记录、"门禁查询失败"记录均可区分。若该留痕本身也失败（telemetry 通道不可用），系统 MUST NOT 让该失败异常逃逸并影响已经完成的 phase——此时的可观察性降级为"无记录"，这是一个如实承认的 Open Risk（design.md 已记录），MUST NOT 用措辞掩盖或假装该情形不存在，也 MUST NOT 为此新增独立的可靠回退持久化落点。无论结算检查失败是否成功留痕，这条留痕义务 MUST NOT 削弱结算检查的纯观测边界——结算检查自身失败 MUST NOT 阻断已经完成的 phase、MUST NOT 触发 auto-decide 收敛或任何状态收敛。
+
+#### Scenario: 结算检查自身失败时仍产生可查的失败记录（round-4 spec-fix 新增，修复 F8；round-5 spec-fix 更正为 best-effort，修复 F2）
+
+- **WHEN** 某次结算检查在读取累计或比较预算时自身失败（而非检测到真实超限），且用于留痕的 telemetry 通道本身可用
+- **THEN** 系统产生一条可被独立统计消费的确定性记录，标识"这一次结算检查未能成功判定"；该记录与"检测到超限"的记录可区分；且该次失败 MUST NOT 阻断已经完成的 phase、MUST NOT 触发 auto-decide 收敛或任何状态收敛
+
+#### Scenario: 结算检查失败且留痕通道自身也失败时可观察性降级为无记录（round-5 spec-fix 新增，修复 F2）
+
+- **WHEN** 某次结算检查自身失败，且系统尝试为这次失败留痕时，用于留痕的 telemetry 通道本身也失败（双重失败）
+- **THEN** 系统 MUST NOT 让该留痕失败的异常逃逸并影响已经完成的 phase、MUST NOT 触发 auto-decide 收敛或任何状态收敛；本次事件的可观察性如实降级为"不存在任何可查记录"，这一降级情形已作为已知 Open Risk 记录在 design.md，MUST NOT 通过新增独立可靠回退落点来消除它——结算检查是纯观测路径，不值得为其引入新的持久化机制与新的失败面
 
 #### Scenario: 超限产生可统计记录
 
@@ -117,18 +132,18 @@
 
 #### Scenario: 超限原因可通过状态查询获得
 
-- **WHEN** 某 change 因累计墙钟预算超限而停止推进
+- **WHEN** 某 change 因累计墙钟预算门禁实际阻止其进入下一个尚未开始的 phase 而停止推进
 - **THEN** 对该 change 运行状态的查询结果中包含可识别为"墙钟预算超限"的原因标识
 
-#### Scenario: archive 跨线后成功归档仍产生可观测的结算记录（round-3 spec-fix 新增，修复 F2）
+#### Scenario: archive 跨线后成功归档仍产生可观测的结算记录（round-3 spec-fix 新增，修复 F2；round-5 spec-fix 补充 state 边界，修复 F1）
 
 - **WHEN** 某 change 的累计墙钟在 archive phase 执行期间跨过预算阈值，但 archive 本身顺利执行完成并成功归档（不存在下一个尚未开始的 phase 供门禁检测）
-- **THEN** 系统仍在 archive 结束后产生一条可识别的结算观测记录，标识本次超限已被检测到；该记录 MUST NOT 阻断已经完成的归档、MUST NOT 回滚归档结果、MUST NOT 触发 auto-decide 收敛
+- **THEN** 系统仍在 archive 结束后通过 telemetry 通道产生一条可识别的结算观测记录，标识本次超限已被检测到；该记录 MUST NOT 阻断已经完成的归档、MUST NOT 回滚归档结果、MUST NOT 触发 auto-decide 收敛；该 change 的运行状态（state）MUST NOT 因这次结算观测而写入"预算超限"的收敛性 reason——它已按既有归档结果正常收敛，可观察性完全由 telemetry 记录承担，不在 state 里留下痕迹
 
-#### Scenario: archive 跨线后失败直接收敛仍产生可观测的结算记录（round-3 spec-fix 新增，修复 F2）
+#### Scenario: archive 跨线后失败直接收敛仍产生可观测的结算记录（round-3 spec-fix 新增，修复 F2；round-5 spec-fix 补充 state 边界，修复 F1）
 
 - **WHEN** 某 change 的累计墙钟在 archive phase 执行期间跨过预算阈值，且 archive 本身执行失败、经决策点直接收敛为其它终态（不再存在下一个尚未开始的 phase 供门禁检测）
-- **THEN** 系统仍在该 archive 尝试结束后产生一条可识别的结算观测记录，与门禁检测产生的"预算超限"记录可区分（不同 reason 或不同字段）、不与因 archive 失败本身而产生的决策记录混淆
+- **THEN** 系统仍在该 archive 尝试结束后通过 telemetry 通道产生一条可识别的结算观测记录，与门禁检测产生的"预算超限"记录可区分（不同 reason 或不同字段）、不与因 archive 失败本身而产生的决策记录混淆；该 change 运行状态中记录的收敛 reason 反映其实际收敛原因（如 archive 失败本身的原因），MUST NOT 被结算观测覆盖或追加为"预算超限"
 
 ### Requirement: 门禁查询失败时 fail-closed，不得放行
 
