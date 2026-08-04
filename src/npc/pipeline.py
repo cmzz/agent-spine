@@ -579,7 +579,11 @@ def _reconcile_and_check_budget_gate(p: _paths.Paths, seq: int, phase: str) -> d
       与 ``events.budget_check`` 的既有原则一致）→ 立即用通用 `_do_phase_exit` 把
       刚被 `_do_phase_enter` 打开的这条 in-progress 记录结清为 failed（不留悬挂
       phase，一并触发既有结算观测），返回标准 ``{"ok": False, ...}`` 错误 dict，
-      调用方必须原样返回给上游、不得继续 spawn/渲染。
+      调用方必须原样返回给上游、不得继续 spawn/渲染。``error`` 字段三取一：
+      ``budget_check_failed``（查询自身失败）/ ``budget_exceeded``（真超限且
+      ``phase-start-gate`` telemetry 写入成功）/ ``budget_exceeded_telemetry_failed``
+      （真超限但该条 telemetry 写入本身失败，round-6 review 修复 F2——门禁拦截效果
+      不受影响，仍不启动 spawn，但调用方 MUST 能区分这次超限记录未必已完整留痕）。
 
     口径细节（区别于 `events.budget_check`）：`_scoped_valid_phases` 只累计
     ``status ∈ {done, failed}`` 的已终结 phase——本函数调用时刚被 `_do_phase_enter`
@@ -650,6 +654,22 @@ def _reconcile_and_check_budget_gate(p: _paths.Paths, seq: int, phase: str) -> d
     # events.py::budget_check 对查询失败同样不 emit phase.budget_exceeded 的既有
     # 先例保持一致（查询失败的可观测性走后续 `npc auto-decide --trigger
     # budget-check-failed` 产生的 auto_decide.decision 事件，不重复建模）。
+    #
+    # round-6 review 修复 F2：门禁拦截（phase-start-gate）不是纯观测——它决定是否
+    # 放行——因此这条 telemetry 写入本身失败 MUST NOT 被静默吞掉再当作一次已完整
+    # 观测的 budget_exceeded 收敛（这与下方 `_run_budget_settlement_observation_safely`
+    # 的"结算观测失败可 best-effort 降级"是两个不同性质的失败，不可混为一谈：结算
+    # 观测本身是纯观测，其失败允许降级；这里的 telemetry 只是为一次已经真实发生、
+    # 已经拦下 spawn 的门禁事件留痕，写入失败不改变门禁拦截的事实，但调用方 MUST
+    # 能从返回结果里区分出"这次超限记录未必写入成功"）。落地方式：telemetry 调用
+    # 失败时，(a) 用专属 `emit_budget_gate_telemetry_failed` best-effort 留一条可区分
+    # 的失败痕迹（其自身失败同样 MUST NOT 传播，双层保护，同 D13 先例）；(b) 返回体
+    # 的 `error` 字段改用 `budget_exceeded_telemetry_failed`（不是 `budget_exceeded`），
+    # 让调用方可以确定性区分"超限记录已完整观测成功" vs "超限已判定但记录写入失败"。
+    # 无论 telemetry 是否写入成功，门禁拦截效果（下方 `_do_phase_exit` 原子结清
+    # in-progress attempt、不启动 spawn）都不受影响——不启动 spawn 是本函数最核心的
+    # 不变量，不能因为 telemetry 失败而被放宽。
+    gate_telemetry_failed = False
     if not query_failed:
         try:
             _telemetry.emit_budget_exceeded(
@@ -664,8 +684,20 @@ def _reconcile_and_check_budget_gate(p: _paths.Paths, seq: int, phase: str) -> d
                 budget_hours=cfg.coder.wall_clock_budget_hours,
                 checkpoint="phase-start-gate",
             )
-        except Exception:
-            pass  # telemetry 留痕失败 MUST NOT 反过来阻断门禁本身的拦截效果
+        except Exception as exc:
+            gate_telemetry_failed = True
+            try:
+                _telemetry.emit_budget_gate_telemetry_failed(
+                    proj_key=p.proj_key,
+                    canonical_proj_key=p.canonical_proj_key,
+                    run_ts=p.run_ts,
+                    change_seq=seq,
+                    change_id=change_id,
+                    phase=phase,
+                    error=type(exc).__name__,
+                )
+            except Exception:
+                pass  # 留痕本身失败：吞掉，不得让这一层失败反过来阻断门禁拦截效果
 
     _do_phase_exit(
         p,
@@ -675,12 +707,18 @@ def _reconcile_and_check_budget_gate(p: _paths.Paths, seq: int, phase: str) -> d
         extra={"reason": reason},
         progress_updates={"status": "needs-user-decision", "reason": reason},
     )
+    if query_failed:
+        error = "budget_check_failed"
+    elif gate_telemetry_failed:
+        error = "budget_exceeded_telemetry_failed"
+    else:
+        error = "budget_exceeded"
     return {
         "ok": False,
         "seq": seq,
         "change_id": change_id,
         "phase": phase,
-        "error": "budget_check_failed" if query_failed else "budget_exceeded",
+        "error": error,
         "reason": reason,
         "cumulative_ms": cumulative_ms,
         "budget_ms": budget_ms,

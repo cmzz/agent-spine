@@ -144,6 +144,18 @@ EMIT_FIELD_CONTRACT: dict[str, frozenset[str]] = {
         "proj_key", "canonical_proj_key", "run_ts", "change_seq", "change_id",
         "phase", "error",
     }),
+    # pipeline.py::_reconcile_and_check_budget_gate()：post-enter 门禁已经真实判定
+    # 超限，但 checkpoint="phase-start-gate" 的 phase.budget_exceeded telemetry 写入
+    # 本身失败时 best-effort 留痕（round-6 review 修复 F2）。与
+    # phase.budget_settlement_check_failed 明确区分：后者是"结算这一纯观测检查
+    # 本身失败"（design D13），前者是"门禁已成功判定超限，但为这次判定留痕的
+    # telemetry 调用失败"——门禁拦截效果本身不受影响（in-progress attempt 仍会被
+    # 原子结清），但调用方 MUST 能从返回结果里区分出"这条 budget_exceeded 记录未必
+    # 写入成功"，不得被误当作一次已完整观测的 budget-exhausted。
+    "phase.budget_gate_telemetry_failed": frozenset({
+        "proj_key", "canonical_proj_key", "run_ts", "change_seq", "change_id",
+        "phase", "error",
+    }),
 }
 
 # token 估算系数：bytes / 4 ≈ tokens（OpenAI/Anthropic tokenizer 在中英混合文本上的中位数）。
@@ -1216,6 +1228,39 @@ def emit_budget_settlement_check_failed(
     emit_event(
         {
             "kind": "phase.budget_settlement_check_failed",
+            "proj_key": proj_key,
+            "canonical_proj_key": canonical_proj_key
+            if canonical_proj_key is not None
+            else proj_key,
+            "run_ts": run_ts,
+            "change_seq": change_seq,
+            "change_id": change_id,
+            "phase": phase,
+            "error": error,
+        }
+    )
+
+
+def emit_budget_gate_telemetry_failed(
+    *,
+    proj_key: str,
+    canonical_proj_key: str | None = None,
+    run_ts: str | None,
+    change_seq: int | None,
+    change_id: str,
+    phase: str,
+    error: str,
+) -> None:
+    """post-enter 门禁真实判定超限、但为其留痕的 ``phase.budget_exceeded``
+    (``checkpoint="phase-start-gate"``) 写入自身失败时的 best-effort 留痕（round-6
+    review 修复 F2）。``error`` 取异常类名，对齐既有
+    ``emit_budget_settlement_check_failed`` 的先例。调用方（
+    ``_reconcile_and_check_budget_gate``）MUST 双层保护本函数的调用——本函数自身
+    失败也 MUST NOT 反过来阻断门禁拦截效果。
+    """
+    emit_event(
+        {
+            "kind": "phase.budget_gate_telemetry_failed",
             "proj_key": proj_key,
             "canonical_proj_key": canonical_proj_key
             if canonical_proj_key is not None

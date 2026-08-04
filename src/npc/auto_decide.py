@@ -255,22 +255,24 @@ def _decide(entry: dict, trigger: str, progress: list[dict] | None = None) -> di
     return out
 
 
-def _find_active_in_progress_phase(entry: dict) -> str | None:
-    """扫描 ``entry["phases"]``，返回第一个 ``status == "in-progress"`` 的 phase 名；
-    没有则返回 ``None``（round-5 review 修复 F1 的显式拒绝守卫用）。
+def _find_all_active_in_progress_phases(entry: dict) -> list[str]:
+    """扫描 ``entry["phases"]``，返回所有 ``status == "in-progress"`` 的 phase 名
+    （按 dict 迭代顺序）。
 
-    与 ``_close_exhausted_active_attempt`` 内部的单 phase 检查共用同一份
-    "in-progress 即活跃 attempt" 判据，但这里不依赖调用方传入的 ``phase`` ——
-    专门用来回答"即便调用方没传 --phase，state 里是否其实存在一个本该被关闭
-    却将被静默遗漏的活跃 attempt"这个问题。
+    round-6 review 修复 F1：之前只返回"第一个"活跃 phase（``_find_active_in_progress_phase``），
+    在 state 中同时存在多条 in-progress 记录（本不应发生，但 fail-closed 原则下
+    MUST 显式检测而非默默只看第一条）时会把其余活跃记录悄悄漏掉。这里改为返回
+    **全部**活跃 phase 名的列表，供调用方判断"唯一匹配 / 缺失 / 歧义（多条）"
+    三态，不再只回答"有没有"。
     """
     phases = entry.get("phases")
     if not isinstance(phases, dict):
-        return None
-    for name, cur in phases.items():
-        if isinstance(cur, dict) and cur.get("status") == "in-progress":
-            return name
-    return None
+        return []
+    return [
+        name
+        for name, cur in phases.items()
+        if isinstance(cur, dict) and cur.get("status") == "in-progress"
+    ]
 
 
 def _close_exhausted_active_attempt(p: _paths.Paths, seq: int, phase: str) -> None:
@@ -364,6 +366,24 @@ def cli(args: argparse.Namespace) -> None:
         # 让它的 duration_ms 与结算观测不再被永久遗漏（见 _close_exhausted_active_attempt）。
         if trigger == "agent-timeout-exhausted":
             phase_arg = getattr(args, "phase", None)
+            active_phases = _find_all_active_in_progress_phases(entry)
+
+            # round-6 review 修复 F1：state 中同时存在多条 in-progress 活跃记录本不
+            # 应发生，但一旦发生，"哪个才是要关闭的那个"就是歧义的——无论调用方传没
+            # 传 --phase，都 MUST fail-closed 拒绝，不得凭 dict 迭代顺序悄悄挑一个关闭。
+            if len(active_phases) > 1:
+                _io.emit_error(
+                    "ambiguous_active_phase_for_exhausted_apply",
+                    (
+                        f"trigger=agent-timeout-exhausted --apply 时 seq={seq} 的 state 中"
+                        f"同时存在 {len(active_phases)} 条 in-progress 活跃 phase"
+                        f"（{sorted(active_phases)!r}）——无法确定应关闭哪一条，"
+                        "拒绝落地并保持 state 不变（round-6 review 修复 F1）。"
+                    ),
+                    exit_code=2,
+                )
+                return
+
             # round-5 review 修复 F1：若调用方没传 --phase，_close_exhausted_active_attempt
             # 会静默 no-op——round-4 之后仍复现的根因正是四个生产调用点漏传 --phase，
             # 而 no-op 不会报错，缺陷得以在两轮 review 间潜伏。这里把"本该关闭却因缺
@@ -371,8 +391,8 @@ def cli(args: argparse.Namespace) -> None:
             # in-progress 活跃 attempt（否则本就无需关闭，缺 --phase 不构成问题，
             # 例如 exhausted 发生在尚未 _do_phase_enter 的边界场景）时才拒绝。
             if not phase_arg:
-                active_phase = _find_active_in_progress_phase(entry)
-                if active_phase:
+                if active_phases:
+                    active_phase = active_phases[0]
                     _io.emit_error(
                         "missing_phase_for_exhausted_apply",
                         (
@@ -385,6 +405,38 @@ def cli(args: argparse.Namespace) -> None:
                         exit_code=2,
                     )
                     return
+            else:
+                # round-6 review 修复 F1：调用方传了 --phase，必须严格校验——非法值
+                # 或与当前唯一活跃 attempt 错配，都 MUST 非零退出且不得修改 state，
+                # 不得静默绕过终末 attempt 关闭（上一轮只拒绝了"缺失"这一种情形）。
+                try:
+                    _events._validate_phase(phase_arg)
+                except ValueError as e:
+                    _io.emit_error(
+                        "invalid_phase_for_exhausted_apply",
+                        (
+                            f"trigger=agent-timeout-exhausted --apply 传入的 --phase="
+                            f"{phase_arg!r} 不合法：{e}；非法值不得被当作"
+                            "no-op 静默放过（round-6 review 修复 F1）。"
+                        ),
+                        exit_code=2,
+                    )
+                    return
+                if active_phases and active_phases[0] != phase_arg:
+                    _io.emit_error(
+                        "phase_mismatch_for_exhausted_apply",
+                        (
+                            f"trigger=agent-timeout-exhausted --apply 传入的 --phase="
+                            f"{phase_arg!r} 与 seq={seq} 当前唯一活跃的 in-progress phase="
+                            f"{active_phases[0]!r} 不一致——真正活跃的 attempt 不会被关闭，"
+                            "拒绝落地并保持 state 不变（round-6 review 修复 F1）。调用方 "
+                            f"MUST 传 --phase {active_phases[0]!r}"
+                        ),
+                        exit_code=2,
+                    )
+                    return
+                # active_phases 为空但 phase_arg 合法：本就无需关闭（例如 exhausted
+                # 发生在尚未 _do_phase_enter 的边界场景），继续沿用既有 no-op 语义。
             _close_exhausted_active_attempt(p, seq, phase_arg)
 
         set_status = decision.get("set_status")

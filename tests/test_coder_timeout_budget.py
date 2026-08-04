@@ -324,6 +324,132 @@ class TestAgentTimeoutExhaustedApplyRequiresPhaseWhenActiveAttempt:
         assert decision["ok"] is True
         assert decision["action"] == "skip"
 
+    def test_illegal_phase_rejected_not_silent_noop(self, env_setup, capsys, make_args):
+        """round-6 review 修复 F1：调用方传入非法 --phase（不匹配
+        ``VALID_PHASE_RE``）时，MUST 非零退出且 MUST NOT 修改 state——之前的实现
+        只在 ``_close_exhausted_active_attempt`` 内部 ``_validate_phase`` 抛错后
+        静默 ``return``，随后 ``cli()`` 仍会照常应用 ``skipped-auto`` 决策，真正
+        活跃的 attempt 因此被绕过关闭。这里驱动真实 ``_auto_decide.cli``，制造一条
+        真实活跃 in-progress attempt，故意传一个不合法的 --phase 值。"""
+        _bootstrap(env_setup, capsys, make_args, "cid-f1-illegal-phase")
+
+        _pipeline._do_phase_enter(env_setup, 1, "fix-r1")
+        capsys.readouterr()
+        for _ in range(5):
+            _agent.record_timeout(
+                _mk(env_setup, make_args, seq=1, phase="fix-r1", base=None, mult=None, max_sec=None)
+            )
+            capsys.readouterr()
+
+        with pytest.raises(SystemExit) as exc:
+            _auto_decide.cli(
+                _mk(
+                    env_setup, make_args, seq=1,
+                    trigger="agent-timeout-exhausted", phase="not-a-real-phase", apply=True,
+                )
+            )
+        assert exc.value.code == 2, "非法 --phase MUST 非 0 退出，不得静默 no-op 后照常收敛"
+
+        payload = _read_emit(capsys)
+        assert payload["ok"] is False
+        assert payload["error"] == "invalid_phase_for_exhausted_apply"
+
+        s = json.loads(env_setup.state_json.read_text())
+        entry = s["progress"][0]
+        assert entry["phases"]["fix-r1"]["status"] == "in-progress", (
+            "非法 --phase 的拒绝路径 MUST NOT 触碰真正活跃的 phase 记录"
+        )
+        assert entry["status"] != "skipped-auto", (
+            "非法 --phase 的拒绝路径 MUST NOT 产出看似正常的 skip 决策/状态写入"
+        )
+        assert "last_trigger" not in entry, "拒绝路径 MUST NOT 写入任何决策落地字段"
+
+    def test_mismatched_legal_phase_rejected_not_silent_noop(
+        self, env_setup, capsys, make_args
+    ):
+        """round-6 review 修复 F1：调用方传入一个**合法**但并非当前活跃 attempt 的
+        --phase（例如活跃的是 fix-r1，却传了 implement）时，MUST 非零退出且
+        MUST NOT 修改 state——之前的实现里 ``_close_exhausted_active_attempt`` 只看
+        ``phases.get(phase)`` 这一条，若该 phase 恰好不是 in-progress（例如从未
+        enter 过，或早已终结）就静默 no-op，真正活跃的 fix-r1 attempt 因此被绕过
+        关闭。这里驱动真实 ``_auto_decide.cli``。"""
+        _bootstrap(env_setup, capsys, make_args, "cid-f1-mismatched-phase")
+
+        _pipeline._do_phase_enter(env_setup, 1, "fix-r1")
+        capsys.readouterr()
+        for _ in range(5):
+            _agent.record_timeout(
+                _mk(env_setup, make_args, seq=1, phase="fix-r1", base=None, mult=None, max_sec=None)
+            )
+            capsys.readouterr()
+
+        with pytest.raises(SystemExit) as exc:
+            _auto_decide.cli(
+                _mk(
+                    env_setup, make_args, seq=1,
+                    trigger="agent-timeout-exhausted", phase="implement", apply=True,
+                )
+            )
+        assert exc.value.code == 2, "错配 --phase MUST 非 0 退出，不得静默绕过真正的活跃 attempt"
+
+        payload = _read_emit(capsys)
+        assert payload["ok"] is False
+        assert payload["error"] == "phase_mismatch_for_exhausted_apply"
+
+        s = json.loads(env_setup.state_json.read_text())
+        entry = s["progress"][0]
+        assert entry["phases"]["fix-r1"]["status"] == "in-progress", (
+            "错配 --phase 的拒绝路径 MUST NOT 触碰真正活跃的 fix-r1 phase 记录"
+        )
+        assert entry["status"] != "skipped-auto"
+        assert "last_trigger" not in entry, "拒绝路径 MUST NOT 写入任何决策落地字段"
+
+    def test_multiple_active_phases_rejected_as_ambiguous(
+        self, env_setup, capsys, make_args
+    ):
+        """round-6 review 修复 F1：state 中同时存在多条 in-progress 活跃记录（本不
+        应发生，但 fail-closed 原则下 MUST 显式拒绝而非凭 dict 迭代顺序悄悄挑一个
+        关闭）——即便调用方传入的 --phase 恰好匹配其中一条，仍 MUST 拒绝，因为
+        另一条同样活跃的记录会被无声漏掉。"""
+        _bootstrap(env_setup, capsys, make_args, "cid-f1-ambiguous-active")
+
+        _pipeline._do_phase_enter(env_setup, 1, "fix-r1")
+        capsys.readouterr()
+        for _ in range(5):
+            _agent.record_timeout(
+                _mk(env_setup, make_args, seq=1, phase="fix-r1", base=None, mult=None, max_sec=None)
+            )
+            capsys.readouterr()
+
+        # 直接在 state 里再伪造一条并发活跃的 in-progress phase（真实生产路径不应
+        # 出现，但 fail-closed 校验必须能识别并拒绝这一状态）。
+        s = json.loads(env_setup.state_json.read_text())
+        s["progress"][0].setdefault("phases", {})["implement"] = {
+            "status": "in-progress",
+            "started_at": "2024-01-01T00:00:00Z",
+        }
+        env_setup.state_json.write_text(json.dumps(s, indent=2))
+
+        with pytest.raises(SystemExit) as exc:
+            _auto_decide.cli(
+                _mk(
+                    env_setup, make_args, seq=1,
+                    trigger="agent-timeout-exhausted", phase="fix-r1", apply=True,
+                )
+            )
+        assert exc.value.code == 2, "多条活跃记录 MUST 非 0 退出，不得凭迭代顺序悄悄挑一个关闭"
+
+        payload = _read_emit(capsys)
+        assert payload["ok"] is False
+        assert payload["error"] == "ambiguous_active_phase_for_exhausted_apply"
+
+        s2 = json.loads(env_setup.state_json.read_text())
+        entry = s2["progress"][0]
+        assert entry["phases"]["fix-r1"]["status"] == "in-progress"
+        assert entry["phases"]["implement"]["status"] == "in-progress"
+        assert entry["status"] != "skipped-auto"
+        assert "last_trigger" not in entry, "拒绝路径 MUST NOT 写入任何决策落地字段"
+
 
 # ============================================================
 # 3.3  守卫测试：spine-run.md 含 timeout-budget 调用（skill 契约不回退）
@@ -1167,6 +1293,117 @@ class TestPostEnterBudgetGateBlocksRespawnAfterSettlement:
         assert result["ok"] is False
         assert result.get("error") == "budget_check_failed"
         assert calls == [], "query_failed 分支不得产出 phase.budget_exceeded 事件"
+
+    def test_post_enter_gate_telemetry_failure_not_swallowed_as_success(
+        self, env_setup, capsys, make_args, monkeypatch
+    ):
+        """round-6 review 修复 F2：post-enter 门禁已经真实判定超限，但
+        ``checkpoint="phase-start-gate"`` 的 ``emit_budget_exceeded`` 写入本身抛错时，
+        MUST NOT 被 ``except Exception: pass`` 静默吞掉再当作一次已完整观测的
+        ``budget_exceeded`` 收敛。这里驱动真实 ``coder.run_fix`` 生产路径（同
+        F1 post-enter 门禁复现前提：僵尸 attempt 结算滚存跨线），让
+        ``emit_budget_exceeded`` 真实抛出异常，断言：
+        (a) 门禁拦截效果不受影响——不启动 spawn、不返回可 spawn 的 deferred 指令，
+            in-progress attempt 仍被原子结清；
+        (b) 返回体 ``error`` 字段与"已完整观测成功"的 ``budget_exceeded`` 可区分
+            （不得误报为已完整观测）；
+        (c) 留下规定的可区分失败痕迹（``emit_budget_gate_telemetry_failed`` 被调用，
+            而不是完全没有任何记录）。
+        """
+        _bootstrap(env_setup, capsys, make_args, "cid-f2-gate-telemetry-fails")
+
+        t0 = 1_700_000_000_000
+        huge_gap = 30 * 3600 * 1000
+        times = iter([t0, t0 + huge_gap, t0 + huge_gap])
+        monkeypatch.setattr(_io, "now_ms", lambda: next(times))
+
+        def _boom(**kw):
+            if kw.get("checkpoint") == "phase-start-gate":
+                raise RuntimeError("telemetry backend unavailable")
+            # phase-exit-settlement（_do_phase_exit 内置结算观测）照常放行，
+            # 不干扰这条与 F2 无关的既有路径。
+
+        monkeypatch.setattr(_pipeline._telemetry, "emit_budget_exceeded", _boom)
+
+        failed_calls = []
+        monkeypatch.setattr(
+            _pipeline._telemetry,
+            "emit_budget_gate_telemetry_failed",
+            lambda **kw: failed_calls.append(kw),
+        )
+
+        _pipeline._do_phase_enter(env_setup, 1, "fix-r1")
+        capsys.readouterr()
+        _agent.record_timeout(
+            _mk(env_setup, make_args, seq=1, phase="fix-r1", base=None, mult=None, max_sec=None)
+        )
+        capsys.readouterr()
+
+        result = _coder.run_fix(env_setup, 1, "cid-f2-gate-telemetry-fails", 1)
+
+        # (a) 门禁拦截效果不受影响：不启动 spawn，attempt 被原子结清。
+        assert result["ok"] is False, "telemetry 写入失败 MUST NOT 放宽门禁拦截，仍不得放行 spawn"
+        assert "deferred" not in result, "telemetry 失败绝不能意外放行可 spawn 的路径"
+        assert "spawn_prompt" not in result
+
+        s = json.loads(env_setup.state_json.read_text())
+        ph = s["progress"][0]["phases"]["fix-r1"]
+        assert ph["status"] == "failed", "telemetry 失败不得让被拦下的 attempt 悬挂 in-progress"
+        assert ph["duration_ms"] is not None
+        assert s["progress"][0]["status"] == "needs-user-decision"
+
+        # (b) 返回体 error 字段必须与"已完整观测成功"的 budget_exceeded 可区分。
+        assert result.get("error") == "budget_exceeded_telemetry_failed", (
+            "telemetry 写入失败的这次超限 MUST NOT 被误报为已完整观测的 budget_exceeded"
+        )
+        assert result.get("error") != "budget_exceeded"
+
+        # (c) 必须留下规定的可区分失败痕迹，不得完全静默。
+        assert len(failed_calls) == 1, (
+            "phase-start-gate telemetry 写入失败 MUST best-effort 留一条可查的失败记录"
+        )
+        assert failed_calls[0]["phase"] == "fix-r1"
+        assert failed_calls[0]["error"] == "RuntimeError"
+
+    def test_post_enter_gate_telemetry_double_failure_still_blocks_spawn(
+        self, env_setup, capsys, make_args, monkeypatch
+    ):
+        """双重失败兜底：连留痕本身（``emit_budget_gate_telemetry_failed``）都失败时，
+        仍 MUST NOT 向上传播、MUST NOT 影响门禁拦截效果（同 D13 对结算检查双重失败
+        的既有先例，这里是门禁拦截侧的同构对称）。"""
+        _bootstrap(env_setup, capsys, make_args, "cid-f2-double-failure")
+
+        t0 = 1_700_000_000_000
+        huge_gap = 30 * 3600 * 1000
+        times = iter([t0, t0 + huge_gap, t0 + huge_gap])
+        monkeypatch.setattr(_io, "now_ms", lambda: next(times))
+
+        def _boom(**kw):
+            if kw.get("checkpoint") == "phase-start-gate":
+                raise RuntimeError("telemetry backend unavailable")
+
+        monkeypatch.setattr(_pipeline._telemetry, "emit_budget_exceeded", _boom)
+        monkeypatch.setattr(
+            _pipeline._telemetry,
+            "emit_budget_gate_telemetry_failed",
+            lambda **kw: (_ for _ in ()).throw(RuntimeError("even the fallback record fails")),
+        )
+
+        _pipeline._do_phase_enter(env_setup, 1, "fix-r1")
+        capsys.readouterr()
+        _agent.record_timeout(
+            _mk(env_setup, make_args, seq=1, phase="fix-r1", base=None, mult=None, max_sec=None)
+        )
+        capsys.readouterr()
+
+        result = _coder.run_fix(env_setup, 1, "cid-f2-double-failure", 1)
+
+        assert result["ok"] is False
+        assert result.get("error") == "budget_exceeded_telemetry_failed"
+
+        s = json.loads(env_setup.state_json.read_text())
+        ph = s["progress"][0]["phases"]["fix-r1"]
+        assert ph["status"] == "failed", "双重 telemetry 失败仍不得让门禁拦截失效/attempt 悬挂"
 
 
 class TestFixInnerLoopConsecutiveTimeoutDurationAccounting:
