@@ -162,12 +162,18 @@ npc MUST 新增一个 RESULT 结构化申报字段 `test_tampering_ack`（非 `n
 
 ### Requirement: 通过硬门的候选与申报内容 MUST 进入 review 输入供其审查
 
-当候选集合非空且经完整申报后 `record_implement` / `record_fix` 成功装订时，npc MUST 在同一次装订成功的持久化步骤中做两件事：(a) 把规范化的候选与申报——每条候选的 `path`、`qualified_id`、命中的 `signals`，以及对应申报的 `reason`、`replacement_coverage`——持久化为一份 JSON 文件；落点复用 `src/npc/focus.py` 既有的「阶段产出持久化 → focus 渲染时读取注入」机制（参照既有 `write_fixed_history_json`/`extract_fixed_history`/`render_fixed_history_section` 三者协作的形态），MUST NOT 新造一套并行的存储或传输通道；(b) 在该 phase 的持久化状态中设置一个布尔标记（`test_tampering_candidates_written = true`），与 (a) 的文件写入同一事务完成。候选集合在某一轮为空（未触发硬门）时，该轮 MUST NOT 产生对应的候选申报文件，也 MUST NOT 设置该标记——标记缺失是"该轮候选集合为空、硬门未触发"这一状态的唯一合法表示。
+当候选集合非空且经完整申报后，`record_implement` / `record_fix` 装订成功的可观察后置条件 MUST 同时满足以下两项，缺一即整体判定装订失败：(a) 把规范化的候选与申报——每条候选的 `path`、`qualified_id`、命中的 `signals`，以及对应申报的 `reason`、`replacement_coverage`——持久化为一份 JSON 文件；落点复用 `src/npc/focus.py` 既有的「阶段产出持久化 → focus 渲染时读取注入」机制（参照既有 `write_fixed_history_json`/`extract_fixed_history`/`render_fixed_history_section` 三者协作的形态），MUST NOT 新造一套并行的存储或传输通道；(b) 在该 phase 的持久化状态中同时写入一个布尔标记 `test_tampering_candidates_written = true` 与一个整数字段 `test_tampering_candidates_count`（值等于 (a) 中写入数组的元素个数，供下方 schema 一致性校验使用）。
+
+**本要求 MUST NOT 使用"原子写入"「同一事务」等无法在单机文件系统上真正兑现、也无法被测试验证的措辞描述 (a)(b) 的关系**；(a)(b) 是两次独立的 I/O（文件写入 + 状态字段写入），二者先后顺序由实现自行选择，但 MUST 满足以下可观察的原子后置条件：只有 (a)(b) 两步都完成，本轮装订才能以 `status="done"` 结束；先完成的一步若在后一步失败时 MUST 被撤销——文件先写入成功、标记写入随后失败：MUST 在返回失败前删除或使已写入的候选文件失效；标记先写入成功、文件写入随后失败：MUST 在返回失败前把已写入的标记撤销为不存在——使外部任何时刻都不会读到「文件存在但标记缺失」或「标记为 true 但文件缺失」这类中间态；任一步骤最终失败时，`record_implement`/`record_fix` MUST 将整轮装订判定为失败（`status="failed"`，拒绝进入 review/archive），MUST NOT 留下任何可被后续 focus 渲染解释为"本轮无候选"的成功状态。
+
+候选集合在某一轮为空（未触发硬门）时，该轮 MUST NOT 产生对应的候选申报文件，也 MUST NOT 设置 `test_tampering_candidates_written`/`test_tampering_candidates_count` 两个字段——标记缺失是"该轮候选集合为空、硬门未触发"这一状态的唯一合法表示。
+
+**持久化文件 schema（MUST 唯一且明确）**：文件内容 MUST 是一个 JSON 数组；数组每个元素 MUST 是一个 JSON object，MUST 恰好含以下五个字段且均不可省略：`path`（string，非空）、`qualified_id`（string，非空）、`signals`（array，元素为 string，非空数组）、`reason`（string，非空）、`replacement_coverage`（string，非空）；数组长度 MUST 等于同一次写入的 `test_tampering_candidates_count`；数组中全部元素的 `(path, qualified_id)` 组合集合 MUST 与本轮实际完整覆盖的候选键集合逐一相等（无遗漏、无重复、无多余）——这是候选与申报能否被 reviewer 完整看到的唯一保证来源。
 
 `focus.py::render` 渲染 round 0 与 round N 的 review focus 文本时，对本轮可见范围内的每个 phase（round 0：仅 `implement`；round N（N>=1）：`implement` 加 `fix-r1`..`fix-rN`），MUST 先读取该 phase 的 `test_tampering_candidates_written` 标记以决定如何处理：
 
 1. **标记不存在或为 false**：该轮候选集合为空，对应候选申报文件预期本就不存在——MUST 跳过，不读取、不报错，这是合法的正常状态。
-2. **标记为 true**：该轮曾触发硬门并成功装订，对应候选申报文件预期存在——MUST 尝试读取；若文件不存在，或文件存在但内容不是合法 JSON，视为"预期存在的历史证据丢失"（区别于第 1 种"该轮本就无候选"的合法缺失），MUST NOT 静默跳过、MUST NOT 当作空列表处理：focus 渲染 MUST 以结构化错误中止（与 `render()` 既有 `missing_implement_commit`/`project_context_missing` 两处错误路径同构），MUST NOT 在缺失这部分内容的情况下继续渲染出一份看似完整的 focus 文本。
+2. **标记为 true**：该轮曾触发硬门并成功装订，对应候选申报文件预期存在且须满足上方 schema——MUST 尝试读取并校验；以下任一情形均视为"预期存在的历史证据丢失"（区别于第 1 种"该轮本就无候选"的合法缺失），MUST NOT 静默跳过、MUST NOT 当作空列表或部分列表处理：文件不存在；文件内容不是合法 JSON；文件内容是合法 JSON 但不是数组，或数组元素缺少五个必填字段之一，或某必填字段为空；数组长度与同一次写入的 `test_tampering_candidates_count` 不一致；数组元素的 `(path, qualified_id)` 键集合与预期候选键集合不一致（缺失、重复或多余）。命中以上任一情形时，focus 渲染 MUST 以结构化错误中止（与 `render()` 既有 `missing_implement_commit`/`project_context_missing` 两处错误路径同构），MUST NOT 在缺失或损坏这部分内容的情况下继续渲染出一份看似完整的 focus 文本。
 
 把每条候选的四项信息渲染进 focus 文本的一个独立段落，使 reviewer 的输入中含有这些内容且可逐条追溯到具体的 `(path, qualified_id)`。若截至本轮可见范围内不存在任何已成功装订的候选申报文件（全部 phase 的标记均不存在或为 false），focus 文本 MUST NOT 出现该段落（与既有 `render_fixed_history_section` 对空列表返回空字符串的先例一致）。
 
@@ -176,7 +182,17 @@ npc MUST 新增一个 RESULT 结构化申报字段 `test_tampering_ack`（非 `n
 #### Scenario: 完整申报成功装订后候选与申报内容被持久化，且持久化标记同步写入
 
 - **WHEN** 候选集合非空，`test_tampering_ack` 指向的 JSON 完整覆盖全部候选，`record_implement`（或 `record_fix`）成功装订
-- **THEN** npc MUST 把规范化候选（`path`/`qualified_id`/`signals`）与对应申报（`reason`/`replacement_coverage`）持久化为一份 JSON 文件，落点复用既有 `focus.py` 阶段产出持久化机制，不引入并行通道；同一次持久化中该 phase 的 `test_tampering_candidates_written` 标记 MUST 被设置为 true
+- **THEN** npc MUST 把规范化候选（`path`/`qualified_id`/`signals`）与对应申报（`reason`/`replacement_coverage`）持久化为一份 JSON 文件，落点复用既有 `focus.py` 阶段产出持久化机制，不引入并行通道；同一次持久化中该 phase 的 `test_tampering_candidates_written` 标记与 `test_tampering_candidates_count` 字段 MUST 被同步写入，`test_tampering_candidates_count` 等于写入数组的元素个数
+
+#### Scenario: 先写候选文件、后写标记时标记写入失败不得留下假成功状态
+
+- **WHEN** 候选集合非空且完整申报，实现选择先持久化候选申报 JSON 文件（写入成功），随后写入该 phase 的 `test_tampering_candidates_written`/`test_tampering_candidates_count` 字段时失败
+- **THEN** `record_implement`/`record_fix` MUST 将整轮装订判定为失败（`status="failed"`，不得进入 review/archive）；MUST 在返回失败前删除或使已写入的候选申报文件失效，不得让「文件存在但标记不存在」的中间态残留到下一次读取——该状态否则会被后续 round 的检出误判为"本轮候选已由更早历史覆盖"或被 focus 渲染逻辑忽略，等价于静默丢失候选
+
+#### Scenario: 先写标记、后写候选文件时文件写入失败不得留下假成功状态
+
+- **WHEN** 候选集合非空且完整申报，实现选择先写入该 phase 的 `test_tampering_candidates_written`/`test_tampering_candidates_count` 字段（写入成功），随后持久化候选申报 JSON 文件时失败
+- **THEN** `record_implement`/`record_fix` MUST 将整轮装订判定为失败（`status="failed"`，不得进入 review/archive）；MUST 在返回失败前把已写入的 `test_tampering_candidates_written`/`test_tampering_candidates_count` 撤销为不存在，不得让「标记为 true 但候选文件不存在」的中间态残留——该状态否则会被 focus 渲染依上方 schema 校验规则判定为"历史证据丢失"并中止渲染，但装订本身却已经以成功状态结束，产生"装订成功、review 却无法进行"的不一致
 
 #### Scenario: focus 渲染注入候选申报段落，可追溯到具体测试
 
@@ -192,6 +208,11 @@ npc MUST 新增一个 RESULT 结构化申报字段 `test_tampering_ack`（非 `n
 
 - **WHEN** 某 phase 的 `test_tampering_candidates_written` 标记为 true（该轮曾触发硬门并成功装订），但对应候选申报文件在渲染时不存在，或存在但内容不是合法 JSON
 - **THEN** `focus.py::render` MUST 中止渲染并返回结构化错误，MUST NOT 将其当作"该轮无候选"静默跳过，MUST NOT 继续渲染出一份缺失这部分内容却看似完整的 focus 文本
+
+#### Scenario: 合法 JSON 但结构错误、内容为空或候选缺失时 focus 渲染同样 MUST fail-closed
+
+- **WHEN** 某 phase 的 `test_tampering_candidates_written` 标记为 true，对应候选申报文件存在且是合法 JSON，但出现以下任一情形：内容不是数组；数组为空（长度为 0）而 `test_tampering_candidates_count` 非零；数组元素缺少 `path`/`qualified_id`/`signals`/`reason`/`replacement_coverage` 五个必填字段之一，或某必填字段为空字符串/空数组；数组长度与同一次写入的 `test_tampering_candidates_count` 不一致；数组元素的 `(path, qualified_id)` 键集合相对预期候选键集合有缺失、重复或多余
+- **THEN** 该情形与"文件不存在"或"内容不是合法 JSON"视为同一类失败——"预期存在的历史证据丢失或不完整"——`focus.py::render` MUST 中止渲染并返回结构化错误，MUST NOT 因 JSON 语法本身合法就放行渲染，也 MUST NOT 只渲染出数组中实际存在的那一部分候选而假装候选历史完整
 
 #### Scenario: reviewer 对申报理由不成立的候选可以产生 blocking finding，但系统不保证逐项覆盖
 
