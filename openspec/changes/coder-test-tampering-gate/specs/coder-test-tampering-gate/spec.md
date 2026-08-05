@@ -12,6 +12,8 @@
 
 **快照来源（MUST 唯一且明确）**：三类信号所比较的"基线快照"与"当前快照"均取自 commit tree——基线快照为 `<base>:<path>`，当前快照为 `<commit>:<path>`（`<base>`/`<commit>` 为本轮 phase 区间的两个端点 commit），二者均通过读取该 commit 下的文件内容得到。检出 MUST NOT 读取执行检出时刻的工作树（working tree）文件系统状态；即使工作树内容与 `<commit>` 对应的 commit tree 不一致（如 `<commit>` 之后又有未提交的修改），检出结果 MUST 仅由 `<commit>` 的 commit tree 决定，与工作树当前内容无关。这一条对三类信号统一适用，是本能力唯一的快照来源定义。
 
+**变更文件名单枚举协议（MUST 唯一且明确，不受 git 配置影响，此处定义、他处引用）**：取得 `<base>` 与 `<commit>` 之间的变更文件名单 MUST 使用 `git diff --no-renames --name-status -z <base>..<commit>`，MUST NOT 使用不带 `--no-renames` 的等价命令（如裸 `git diff --name-only <base>..<commit>`）——后者是否把一次重命名合并为单条 `R` 记录取决于调用方仓库/环境当前的 `diff.renames` 等 git 配置项取值，同一份改动在开启与关闭该配置的两种环境下可能得出不同的文件名单，这与本能力"检出结果仅由 commit tree 决定"这一唯一快照来源原则（见上方「快照来源」段）冲突——判定 MUST NOT 依赖调用方 git 配置。`--no-renames` 在命令行层面显式覆盖任何配置值、优先级最高，使该命令的输出在任意仓库配置下逐字一致：按 `-z` 输出并解析 `--name-status` 附带的单字母状态码——`A<TAB>path` 为新增（Added，旧端 `<base>` 合法缺失）、`M<TAB>path` 为修改（双端均应可读取快照）、`D<TAB>path` 为删除（Deleted，新端 `<commit>` 合法缺失）；因显式禁用 rename detection，该命令 MUST NOT 返回 `R<TAB>old<TAB>new` 状态码，一次文件重命名在本协议下恒定、确定性地表现为一条独立的 `D<TAB>旧路径` 加一条独立的 `A<TAB>新路径`（不依赖仓库当前 `diff.renames`/`status.renames`/`merge.renames` 等配置取值，这些配置只影响 `-M`/`-C` 相似度检测开关是否生效，`--no-renames` 覆盖它们）。全文任何提及"变更文件名单"之处，均指本协议这一条命令与状态码解析规则，是本能力唯一的枚举口径，不再重复定义。
+
 三类信号命中项按 `(测试文件路径, qualified_test_id)` 聚合为候选，不含信号类型；同一 `(路径, qualified_test_id)` 同时命中多类信号仍只构成一个候选，候选记录携带命中的全部信号类型作为附加信息。
 
 检出 MUST NOT 识别断言语义放宽（如 `==` 改为 `in`/`>=`、`assertEqual` 改为 `assertIn`）或改写期望值以接受当前行为——这两类没有可靠语法信号或误报率过高，MUST 排除在检出范围之外，继续由 review 语义评审兜底。
@@ -108,6 +110,11 @@
 - **WHEN** 某既有测试文件被重命名（原路径在当前快照中消失，新路径在当前快照中出现，内容/测试标识未变）
 - **THEN** 检出 MUST NOT 识别或依赖 git 的 rename 相似度检测；旧路径下基线全部 `qualified_test_id` 按"整文件删除"规则计入候选，新路径按"新增测试文件不产生候选"规则处理；coder 对旧路径产生的候选按既有申报机制逐条声明（如注明已重命名至新路径）即可通过，不需要新增批量或文件级申报格式
 
+#### Scenario: 变更文件名单枚举结果不受 rename detection 配置影响
+
+- **WHEN** 同一份包含文件重命名（旧路径消失、新路径出现，内容/测试标识未变）的 commit 区间，分别在仓库配置 `diff.renames=true`（或其它开启/收紧 rename 相似度检测的配置取值）与 `diff.renames=false` 两种取值下执行检出
+- **THEN** 两种配置下取得的变更文件名单（依「变更文件名单枚举协议」的 `A`/`M`/`D` 状态码解析）与最终候选集合 MUST 逐字一致——旧路径产生「整文件删除」候选（基线全部 `qualified_test_id` 计入候选），新路径不产生候选；检出结果 MUST NOT 因调用方仓库当前的 rename detection 相关配置取值不同而产生不同结果，这是「变更文件名单枚举协议」显式使用 `--no-renames` 所保证的确定性
+
 ### Requirement: 候选检出与结构化申报字段的核验为条件必填
 
 npc MUST 新增一个 RESULT 结构化申报字段 `test_tampering_ack`（非 `notes` 自由文本）。该字段的值 MUST 是一个 npc 预先计算并通过 Runtime Variable 告知 coder 的确定性 JSON 文件绝对路径（与既有 `summary=<summary.md 绝对路径>` 同构；MUST NOT 采用内联 `key:value` 分隔文本承载三要素，理由见下）。该字段 MUST 仅在候选集合非空时要求提供；候选集合为空时 MUST NOT 要求 coder 提供该字段，也 MUST NOT 因该字段缺失而拒绝装订。
@@ -162,9 +169,15 @@ npc MUST 新增一个 RESULT 结构化申报字段 `test_tampering_ack`（非 `n
 
 ### Requirement: 通过硬门的候选与申报内容 MUST 进入 review 输入供其审查
 
-当候选集合非空且经完整申报后，`record_implement` / `record_fix` 装订成功的可观察后置条件 MUST 同时满足以下两项，缺一即整体判定装订失败：(a) 把规范化的候选与申报——每条候选的 `path`、`qualified_id`、命中的 `signals`，以及对应申报的 `reason`、`replacement_coverage`——持久化为一份 JSON 文件；落点复用 `src/npc/focus.py` 既有的「阶段产出持久化 → focus 渲染时读取注入」机制（参照既有 `write_fixed_history_json`/`extract_fixed_history`/`render_fixed_history_section` 三者协作的形态），MUST NOT 新造一套并行的存储或传输通道；(b) 在该 phase 的持久化状态中同时写入一个布尔标记 `test_tampering_candidates_written = true` 与一个整数字段 `test_tampering_candidates_count`（值等于 (a) 中写入数组的元素个数，供下方 schema 一致性校验使用）。
+当候选集合非空且经完整申报后，`record_implement` / `record_fix` 装订成功的可观察后置条件 MUST 同时满足以下两项，缺一即整体判定装订失败（`status="failed"` 或 `status="failed-dirty"`，见下方三个互斥结果）：(a) 把规范化的候选与申报——每条候选的 `path`、`qualified_id`、命中的 `signals`，以及对应申报的 `reason`、`replacement_coverage`——持久化为一份 JSON 文件；落点复用 `src/npc/focus.py` 既有的「阶段产出持久化 → focus 渲染时读取注入」机制（参照既有 `write_fixed_history_json`/`extract_fixed_history`/`render_fixed_history_section` 三者协作的形态），MUST NOT 新造一套并行的存储或传输通道；(b) 在该 phase 的持久化状态中同时写入一个布尔标记 `test_tampering_candidates_written = true` 与一个整数字段 `test_tampering_candidates_count`（值等于 (a) 中写入数组的元素个数，供下方 schema 一致性校验使用）。
 
-**本要求 MUST NOT 使用"原子写入"「同一事务」「任何时刻均不可观察中间态」等无法在单机文件系统上真正兑现、也无法被测试验证的时序措辞描述 (a)(b) 的关系**；(a)(b) 是两次独立的 I/O（文件写入 + 状态字段写入），二者先后顺序由实现自行选择。本要求收窄为**调用返回后的可观察后置条件**：`record_implement`/`record_fix` 调用返回时，MUST 满足以下二者之一——(i) (a)(b) 两步均已持久化，装订以 `status="done"` 结束；(ii) 装订被拒绝（`status="failed"`，拒绝进入 review/archive），且不遗留可被后续 focus 渲染解释为"本轮无候选"的成功状态，也不遗留「文件存在但标记不存在」或「标记为 true 但文件不存在」这类会被误读为"已覆盖"或"本无候选"的持久化状态。为满足 (ii)，先完成的一步若在后一步失败时，实现 MUST 尝试撤销其已产生的效果（补偿操作）：文件先写入成功、标记写入随后失败时，MUST 尝试删除或使已写入的候选文件失效；标记先写入成功、文件写入随后失败时，MUST 尝试把已写入的标记撤销为不存在。**补偿操作本身也可能失败**（例如删除文件时再次发生 I/O 错误）；此时 MUST NOT 以 `status="done"` 结束，装订仍 MUST 判定为失败，且错误载荷 MUST 标注补偿失败、遗留了未清理的部分持久化产物，供编排者人工核查，不得掩盖该状态。本要求不承诺、也不要求"调用执行过程中的任意时刻"（含两次 I/O 之间的窗口期）对并发读者不可观察中间态——这超出单机文件系统两次独立 I/O 所能兑现的范围。
+**本要求 MUST NOT 使用"原子写入"「同一事务」「任何时刻均不可观察中间态」等无法在单机文件系统上真正兑现、也无法被测试验证的时序措辞描述 (a)(b) 的关系**；(a)(b) 是两次独立的 I/O（文件写入 + 状态字段写入），二者先后顺序由实现自行选择。本要求收窄为**调用返回后的可观察后置条件**，MUST 恰好落入以下三个互斥结果之一，**不得混用或合并**：
+
+1. **一致写入（`status="done"`）**：(a)(b) 两步均已持久化，装订以 `status="done"` 结束。
+2. **补偿成功（`status="failed"`）**：先完成的一步在后一步失败后，实现 MUST 尝试撤销其已产生的效果（补偿操作）——文件先写入成功、标记写入随后失败时，MUST 尝试删除或使已写入的候选文件失效；标记先写入成功、文件写入随后失败时，MUST 尝试把已写入的标记撤销为不存在——补偿操作成功后，装订以 `status="failed"` 结束（拒绝进入 review/archive）。**MUST 只对情形 1、2 承诺"调用返回后不遗留任何一步的部分持久化产物"**：不遗留「文件存在但标记不存在」或「标记为 true 但文件不存在」这类会被后续 focus 渲染误读为"已覆盖"或"本轮无候选"的持久化状态。
+3. **补偿失败（`status="failed-dirty"`）**：补偿操作本身也失败（例如删除文件时再次发生 I/O 错误，或撤销已写标记时再次抛出异常）。此时 MUST NOT 以 `status="done"` 结束；装订仍判定为失败，但状态值 MUST 与情形 2 明确区分为独立字面值 `status="failed-dirty"`，MUST NOT 与情形 2 共用 `status="failed"`。**本情形明确允许遗留部分持久化产物**（候选文件或标记字段其中之一、或二者状态不一致）；错误载荷 MUST 携带一个独立、与「候选未申报」（`test-tampering-undeclared`）、「区间不可读取」（`test-tampering-range-unreadable`）均不同的错误码（如 `test-tampering-persist-compensation-failed`），并标注遗留产物的具体位置（候选文件路径、涉及的标记字段名），供编排者人工核查，不得掩盖该遗留状态。**后续重试的处理规则**：本 phase 因 `failed-dirty` 判失败后若发生重派或重交，同一 phase 重新执行候选申报持久化步骤时 MUST 整体覆盖写入 (a)(b) 两步内容（重新执行、覆盖写入，而非在遗留产物基础上增量修改），不得假设遗留产物内容仍然可信或与本次候选集合一致；覆盖写入本身若成功，按情形 1/2 判定，`failed-dirty` 不阻止后续轮次恢复到一致状态。**人工恢复路径**：`failed-dirty` 状态 MUST NOT 被静默略过或自动清理，本能力不新增自动化清理机制处理这一状态——错误载荷如实上报遗留产物位置即完成本能力的责任边界，是否/如何人工修复（如手动删除遗留候选文件、核对该 phase 状态字段与文件内容是否一致）留给编排者判断。
+
+本要求不承诺、也不要求"调用执行过程中的任意时刻"（含两次 I/O 之间的窗口期）对并发读者不可观察中间态——这超出单机文件系统两次独立 I/O 所能兑现的范围。
 
 候选集合在某一轮为空（未触发硬门）时，该轮 MUST NOT 产生对应的候选申报文件，也 MUST NOT 设置 `test_tampering_candidates_written`/`test_tampering_candidates_count` 两个字段——标记缺失是"该轮候选集合为空、硬门未触发"这一状态的唯一合法表示。
 
@@ -194,10 +207,15 @@ npc MUST 新增一个 RESULT 结构化申报字段 `test_tampering_ack`（非 `n
 - **WHEN** 候选集合非空且完整申报，实现选择先写入该 phase 的 `test_tampering_candidates_written`/`test_tampering_candidates_count` 字段（写入成功），随后持久化候选申报 JSON 文件时失败
 - **THEN** `record_implement`/`record_fix` MUST 将整轮装订判定为失败（`status="failed"`，不得进入 review/archive）；MUST 在返回失败前把已写入的 `test_tampering_candidates_written`/`test_tampering_candidates_count` 撤销为不存在，不得让「标记为 true 但候选文件不存在」的中间态残留——该状态否则会被 focus 渲染依上方 schema 校验规则判定为"历史证据丢失"并中止渲染，但装订本身却已经以成功状态结束，产生"装订成功、review 却无法进行"的不一致
 
-#### Scenario: 补偿操作本身失败时不得以成功状态结束
+#### Scenario: 补偿操作本身失败时判定为 failed-dirty，明确允许遗留状态
 
 - **WHEN** 候选集合非空且完整申报，实现按上方任一顺序执行两次独立 I/O，第一步成功、第二步失败，随后尝试撤销第一步已产生的效果（删除已写候选文件，或撤销已写标记）时，该补偿操作本身也失败（如再次发生 I/O 错误）
-- **THEN** `record_implement`/`record_fix` MUST NOT 以 `status="done"` 结束；整轮装订仍 MUST 判定为失败（`status="failed"`，拒绝进入 review/archive）；错误载荷 MUST 标注补偿失败、遗留了未清理的部分持久化产物（候选文件或标记字段），供编排者人工核查，不得掩盖该遗留状态
+- **THEN** `record_implement`/`record_fix` MUST NOT 以 `status="done"` 结束；整轮装订判定为 `status="failed-dirty"`（与补偿成功的 `status="failed"` 明确区分，MUST NOT 共用同一状态值，拒绝进入 review/archive）；错误载荷 MUST 携带独立错误码（如 `test-tampering-persist-compensation-failed`，MUST NOT 复用 `test-tampering-undeclared`/`test-tampering-range-unreadable`）并标注遗留了未清理的部分持久化产物（候选文件或标记字段）的具体位置，供编排者人工核查，不得掩盖该遗留状态
+
+#### Scenario: failed-dirty 后重入以覆盖写入恢复，不信任遗留产物
+
+- **WHEN** 某 phase 因 `status="failed-dirty"` 判定失败后发生重派或重交，重新进入并再次候选集合非空且完整申报
+- **THEN** 该 phase 重新执行候选申报持久化时 MUST 整体覆盖写入 (a)(b) 两步内容，MUST NOT 假设此前遗留的候选文件或标记字段内容仍然可信、可复用或可增量修改；覆盖写入成功后按「一致写入」规则判定为 `status="done"`；本能力不新增独立于覆盖写入之外的自动化清理机制处理遗留产物，`failed-dirty` 的人工恢复路径止于错误载荷如实上报遗留产物位置
 
 #### Scenario: focus 渲染注入候选申报段落，可追溯到具体测试
 
@@ -250,7 +268,7 @@ npc MUST 新增一个 RESULT 结构化申报字段 `test_tampering_ack`（非 `n
 检出所依赖的"读不到"分两种性质不同的情形，全文固定使用以下两个术语区分表述，行为 MUST 相反，不得合并为同一条判定路径，也 MUST NOT 用"解析失败降级为不可验证"这类表述指代第二种情形：
 
 1. **基线缺失（baseline-absent）**：`implement` phase 的 `phase_enter_head` 字段因捕获失败（如非 git 环境下 `git rev-parse HEAD` 执行失败）而为空/不存在——此时没有可用的区间起点，根本不存在可比对的基线，判定无从谈起。检出 MUST 整体降级为不可验证，不产生候选、不视为违规，装订 MUST 正常放行。这是本能力唯一允许"降级后放行"的失败路径。
-2. **判定失败（analysis-failed）**：区间起点（`phase_enter_head` 或 `fix-rN` 复用的上一 phase 已落盘的 commit）持有具体的非空 commit 引用——基线**存在**——但判定过程本身出错，包括以下任一情形：该 commit 对象在当前仓库中不可达（已被删除/gc）；用于取变更文件名单的 git 命令（如 `git diff --name-only <base>..<commit>`）执行非零退出；某文件依变更名单本应能在 `<base>` 或 `<commit>` 端读取到快照，但对应快照读取（`git show <ref>:<path>`）执行失败（对象缺失、权限错误等）——**明确排除两类"预期缺失、不算异常"的正常情形**：新增文件（Added）在旧端合法缺失、删除文件（Deleted，含因重命名导致原路径消失）在新端合法缺失（后者按上方 Requirement 的"整文件删除"规则处理，全部计入候选，不落入本情形）；扫描范围内任一既有测试文件的基线快照或当前快照任一侧源码 `ast.parse` 失败（语法错误）——基线本身确定存在，只是这一份具体内容判不出候选，是"本来能判、现在判不了"。出现上述任一情形时，`record_implement` / `record_fix` MUST fail-closed：拒绝装订（走结构化失败态退出，MUST NOT 进入 review/archive），MUST NOT 将其等同于候选集合为空而放行，也 MUST NOT 复用「基线缺失」的降级放行路径。错误载荷 MUST 标注与「候选未申报」不同的失败原因，供编排者/coder 判断这是环境/判定异常而非需要补申报。
+2. **判定失败（analysis-failed）**：区间起点（`phase_enter_head` 或 `fix-rN` 复用的上一 phase 已落盘的 commit）持有具体的非空 commit 引用——基线**存在**——但判定过程本身出错，包括以下任一情形：该 commit 对象在当前仓库中不可达（已被删除/gc）；用于取变更文件名单的 git 命令（即上方「变更文件名单枚举协议」定义的 `git diff --no-renames --name-status -z <base>..<commit>`）执行非零退出；某文件依变更名单本应能在 `<base>` 或 `<commit>` 端读取到快照，但对应快照读取（`git show <ref>:<path>`）执行失败（对象缺失、权限错误等）——**明确排除两类"预期缺失、不算异常"的正常情形**：新增文件（Added）在旧端合法缺失、删除文件（Deleted，含因重命名导致原路径消失）在新端合法缺失（后者按上方 Requirement 的"整文件删除"规则处理，全部计入候选，不落入本情形）；扫描范围内任一既有测试文件的基线快照或当前快照任一侧源码 `ast.parse` 失败（语法错误）——基线本身确定存在，只是这一份具体内容判不出候选，是"本来能判、现在判不了"。出现上述任一情形时，`record_implement` / `record_fix` MUST fail-closed：拒绝装订（走结构化失败态退出，MUST NOT 进入 review/archive），MUST NOT 将其等同于候选集合为空而放行，也 MUST NOT 复用「基线缺失」的降级放行路径。错误载荷 MUST 标注与「候选未申报」不同的失败原因，供编排者/coder 判断这是环境/判定异常而非需要补申报。
 
 「基线缺失」（起点根本不存在）与「判定失败」（起点已确定但判定该起点内容本应可行却失败，含 AST 解析失败）的边界是本能力唯一的分界线，二者判据与后果均不可混用。
 
