@@ -164,16 +164,16 @@ npc MUST 新增一个 RESULT 结构化申报字段 `test_tampering_ack`（非 `n
 
 当候选集合非空且经完整申报后，`record_implement` / `record_fix` 装订成功的可观察后置条件 MUST 同时满足以下两项，缺一即整体判定装订失败：(a) 把规范化的候选与申报——每条候选的 `path`、`qualified_id`、命中的 `signals`，以及对应申报的 `reason`、`replacement_coverage`——持久化为一份 JSON 文件；落点复用 `src/npc/focus.py` 既有的「阶段产出持久化 → focus 渲染时读取注入」机制（参照既有 `write_fixed_history_json`/`extract_fixed_history`/`render_fixed_history_section` 三者协作的形态），MUST NOT 新造一套并行的存储或传输通道；(b) 在该 phase 的持久化状态中同时写入一个布尔标记 `test_tampering_candidates_written = true` 与一个整数字段 `test_tampering_candidates_count`（值等于 (a) 中写入数组的元素个数，供下方 schema 一致性校验使用）。
 
-**本要求 MUST NOT 使用"原子写入"「同一事务」等无法在单机文件系统上真正兑现、也无法被测试验证的措辞描述 (a)(b) 的关系**；(a)(b) 是两次独立的 I/O（文件写入 + 状态字段写入），二者先后顺序由实现自行选择，但 MUST 满足以下可观察的原子后置条件：只有 (a)(b) 两步都完成，本轮装订才能以 `status="done"` 结束；先完成的一步若在后一步失败时 MUST 被撤销——文件先写入成功、标记写入随后失败：MUST 在返回失败前删除或使已写入的候选文件失效；标记先写入成功、文件写入随后失败：MUST 在返回失败前把已写入的标记撤销为不存在——使外部任何时刻都不会读到「文件存在但标记缺失」或「标记为 true 但文件缺失」这类中间态；任一步骤最终失败时，`record_implement`/`record_fix` MUST 将整轮装订判定为失败（`status="failed"`，拒绝进入 review/archive），MUST NOT 留下任何可被后续 focus 渲染解释为"本轮无候选"的成功状态。
+**本要求 MUST NOT 使用"原子写入"「同一事务」「任何时刻均不可观察中间态」等无法在单机文件系统上真正兑现、也无法被测试验证的时序措辞描述 (a)(b) 的关系**；(a)(b) 是两次独立的 I/O（文件写入 + 状态字段写入），二者先后顺序由实现自行选择。本要求收窄为**调用返回后的可观察后置条件**：`record_implement`/`record_fix` 调用返回时，MUST 满足以下二者之一——(i) (a)(b) 两步均已持久化，装订以 `status="done"` 结束；(ii) 装订被拒绝（`status="failed"`，拒绝进入 review/archive），且不遗留可被后续 focus 渲染解释为"本轮无候选"的成功状态，也不遗留「文件存在但标记不存在」或「标记为 true 但文件不存在」这类会被误读为"已覆盖"或"本无候选"的持久化状态。为满足 (ii)，先完成的一步若在后一步失败时，实现 MUST 尝试撤销其已产生的效果（补偿操作）：文件先写入成功、标记写入随后失败时，MUST 尝试删除或使已写入的候选文件失效；标记先写入成功、文件写入随后失败时，MUST 尝试把已写入的标记撤销为不存在。**补偿操作本身也可能失败**（例如删除文件时再次发生 I/O 错误）；此时 MUST NOT 以 `status="done"` 结束，装订仍 MUST 判定为失败，且错误载荷 MUST 标注补偿失败、遗留了未清理的部分持久化产物，供编排者人工核查，不得掩盖该状态。本要求不承诺、也不要求"调用执行过程中的任意时刻"（含两次 I/O 之间的窗口期）对并发读者不可观察中间态——这超出单机文件系统两次独立 I/O 所能兑现的范围。
 
 候选集合在某一轮为空（未触发硬门）时，该轮 MUST NOT 产生对应的候选申报文件，也 MUST NOT 设置 `test_tampering_candidates_written`/`test_tampering_candidates_count` 两个字段——标记缺失是"该轮候选集合为空、硬门未触发"这一状态的唯一合法表示。
 
-**持久化文件 schema（MUST 唯一且明确）**：文件内容 MUST 是一个 JSON 数组；数组每个元素 MUST 是一个 JSON object，MUST 恰好含以下五个字段且均不可省略：`path`（string，非空）、`qualified_id`（string，非空）、`signals`（array，元素为 string，非空数组）、`reason`（string，非空）、`replacement_coverage`（string，非空）；数组长度 MUST 等于同一次写入的 `test_tampering_candidates_count`；数组中全部元素的 `(path, qualified_id)` 组合集合 MUST 与本轮实际完整覆盖的候选键集合逐一相等（无遗漏、无重复、无多余）——这是候选与申报能否被 reviewer 完整看到的唯一保证来源。
+**持久化文件 schema（MUST 唯一且明确）**：文件内容 MUST 是一个 JSON 数组；数组每个元素 MUST 是一个 JSON object，MUST 恰好含以下五个字段且均不可省略：`path`（string，非空）、`qualified_id`（string，非空）、`signals`（array，元素为 string，非空数组）、`reason`（string，非空）、`replacement_coverage`（string，非空）；数组长度 MUST 等于同一次写入的 `test_tampering_candidates_count`。**已知边界**：focus 阶段没有独立于该文件之外的预期候选键集合可供比对（唯一的候选键集合本身就来自这份文件），因此「数组元素的 `(path, qualified_id)` 键集合与预期候选集合完全一致」这一保证不成立、本能力 MUST NOT 声称提供——校验止于 schema 合法性（字段、类型、必填、非空）与数量一致性（数组长度 == `test_tampering_candidates_count`）两项；等数量的键被替换（如把候选 A 误写成不在候选集合中的键 B，同时数组长度仍与 count 相符）无法被本机制检出，MUST NOT 通过新增「独立持久化候选键摘要」或「按已落盘 commit 重算候选键集合」等机制弥补——那属于本轮明确排除的新脚手架，交由 review 语义评审兜底。
 
 `focus.py::render` 渲染 round 0 与 round N 的 review focus 文本时，对本轮可见范围内的每个 phase（round 0：仅 `implement`；round N（N>=1）：`implement` 加 `fix-r1`..`fix-rN`），MUST 先读取该 phase 的 `test_tampering_candidates_written` 标记以决定如何处理：
 
 1. **标记不存在或为 false**：该轮候选集合为空，对应候选申报文件预期本就不存在——MUST 跳过，不读取、不报错，这是合法的正常状态。
-2. **标记为 true**：该轮曾触发硬门并成功装订，对应候选申报文件预期存在且须满足上方 schema——MUST 尝试读取并校验；以下任一情形均视为"预期存在的历史证据丢失"（区别于第 1 种"该轮本就无候选"的合法缺失），MUST NOT 静默跳过、MUST NOT 当作空列表或部分列表处理：文件不存在；文件内容不是合法 JSON；文件内容是合法 JSON 但不是数组，或数组元素缺少五个必填字段之一，或某必填字段为空；数组长度与同一次写入的 `test_tampering_candidates_count` 不一致；数组元素的 `(path, qualified_id)` 键集合与预期候选键集合不一致（缺失、重复或多余）。命中以上任一情形时，focus 渲染 MUST 以结构化错误中止（与 `render()` 既有 `missing_implement_commit`/`project_context_missing` 两处错误路径同构），MUST NOT 在缺失或损坏这部分内容的情况下继续渲染出一份看似完整的 focus 文本。
+2. **标记为 true**：该轮曾触发硬门并成功装订，对应候选申报文件预期存在且须满足上方 schema——MUST 尝试读取并校验；以下任一情形均视为"预期存在的历史证据丢失"（区别于第 1 种"该轮本就无候选"的合法缺失），MUST NOT 静默跳过、MUST NOT 当作空列表或部分列表处理：文件不存在；文件内容不是合法 JSON；文件内容是合法 JSON 但不是数组，或数组元素缺少五个必填字段之一，或某必填字段为空；数组长度与同一次写入的 `test_tampering_candidates_count` 不一致。命中以上任一情形时，focus 渲染 MUST 以结构化错误中止（与 `render()` 既有 `missing_implement_commit`/`project_context_missing` 两处错误路径同构），MUST NOT 在缺失或损坏这部分内容的情况下继续渲染出一份看似完整的 focus 文本。（键集合与预期候选集合是否一致不在校验范围——见上方持久化文件 schema 段「已知边界」。）
 
 把每条候选的四项信息渲染进 focus 文本的一个独立段落，使 reviewer 的输入中含有这些内容且可逐条追溯到具体的 `(path, qualified_id)`。若截至本轮可见范围内不存在任何已成功装订的候选申报文件（全部 phase 的标记均不存在或为 false），focus 文本 MUST NOT 出现该段落（与既有 `render_fixed_history_section` 对空列表返回空字符串的先例一致）。
 
@@ -194,6 +194,11 @@ npc MUST 新增一个 RESULT 结构化申报字段 `test_tampering_ack`（非 `n
 - **WHEN** 候选集合非空且完整申报，实现选择先写入该 phase 的 `test_tampering_candidates_written`/`test_tampering_candidates_count` 字段（写入成功），随后持久化候选申报 JSON 文件时失败
 - **THEN** `record_implement`/`record_fix` MUST 将整轮装订判定为失败（`status="failed"`，不得进入 review/archive）；MUST 在返回失败前把已写入的 `test_tampering_candidates_written`/`test_tampering_candidates_count` 撤销为不存在，不得让「标记为 true 但候选文件不存在」的中间态残留——该状态否则会被 focus 渲染依上方 schema 校验规则判定为"历史证据丢失"并中止渲染，但装订本身却已经以成功状态结束，产生"装订成功、review 却无法进行"的不一致
 
+#### Scenario: 补偿操作本身失败时不得以成功状态结束
+
+- **WHEN** 候选集合非空且完整申报，实现按上方任一顺序执行两次独立 I/O，第一步成功、第二步失败，随后尝试撤销第一步已产生的效果（删除已写候选文件，或撤销已写标记）时，该补偿操作本身也失败（如再次发生 I/O 错误）
+- **THEN** `record_implement`/`record_fix` MUST NOT 以 `status="done"` 结束；整轮装订仍 MUST 判定为失败（`status="failed"`，拒绝进入 review/archive）；错误载荷 MUST 标注补偿失败、遗留了未清理的部分持久化产物（候选文件或标记字段），供编排者人工核查，不得掩盖该遗留状态
+
 #### Scenario: focus 渲染注入候选申报段落，可追溯到具体测试
 
 - **WHEN** 渲染某一轮的 review focus 文本，本轮可见范围内至少有一个 phase 的 `test_tampering_candidates_written` 标记为 true 且对应候选申报文件存在且合法
@@ -211,8 +216,8 @@ npc MUST 新增一个 RESULT 结构化申报字段 `test_tampering_ack`（非 `n
 
 #### Scenario: 合法 JSON 但结构错误、内容为空或候选缺失时 focus 渲染同样 MUST fail-closed
 
-- **WHEN** 某 phase 的 `test_tampering_candidates_written` 标记为 true，对应候选申报文件存在且是合法 JSON，但出现以下任一情形：内容不是数组；数组为空（长度为 0）而 `test_tampering_candidates_count` 非零；数组元素缺少 `path`/`qualified_id`/`signals`/`reason`/`replacement_coverage` 五个必填字段之一，或某必填字段为空字符串/空数组；数组长度与同一次写入的 `test_tampering_candidates_count` 不一致；数组元素的 `(path, qualified_id)` 键集合相对预期候选键集合有缺失、重复或多余
-- **THEN** 该情形与"文件不存在"或"内容不是合法 JSON"视为同一类失败——"预期存在的历史证据丢失或不完整"——`focus.py::render` MUST 中止渲染并返回结构化错误，MUST NOT 因 JSON 语法本身合法就放行渲染，也 MUST NOT 只渲染出数组中实际存在的那一部分候选而假装候选历史完整
+- **WHEN** 某 phase 的 `test_tampering_candidates_written` 标记为 true，对应候选申报文件存在且是合法 JSON，但出现以下任一情形：内容不是数组；数组为空（长度为 0）而 `test_tampering_candidates_count` 非零；数组元素缺少 `path`/`qualified_id`/`signals`/`reason`/`replacement_coverage` 五个必填字段之一，或某必填字段为空字符串/空数组；数组长度与同一次写入的 `test_tampering_candidates_count` 不一致
+- **THEN** 该情形与"文件不存在"或"内容不是合法 JSON"视为同一类失败——"预期存在的历史证据丢失或不完整"——`focus.py::render` MUST 中止渲染并返回结构化错误，MUST NOT 因 JSON 语法本身合法就放行渲染，也 MUST NOT 只渲染出数组中实际存在的那一部分候选而假装候选历史完整（数组元素的 `(path, qualified_id)` 键集合是否与"预期候选集合"一致不在本 Scenario 校验范围——见上方持久化文件 schema 段「已知边界」，focus 阶段无法独立验证候选键集合未被篡改）
 
 #### Scenario: reviewer 对申报理由不成立的候选可以产生 blocking finding，但系统不保证逐项覆盖
 
