@@ -1,0 +1,107 @@
+## 0. 落点清单（确定性枚举）
+
+以下命令在仓库根（`/Users/ethan/.spine/worktrees/-Users-ethan-Workspace-agent-spine/2026-08-05-1122-2483a70`）执行。
+
+```
+$ rg -n "RESULT_REQUIRED_KEYS" --type py | wc -l
+32
+```
+32 处匹配，分两类：(a) 定义/校验逻辑本体 6 处（`src/npc/pipeline.py:1734/1761/1762/1773/1800/1810`）——本 change **不改**这份 frozenset 本体（design：`test_tampering_ack` 是条件必填，MUST NOT 塞进无条件 `RESULT_REQUIRED_KEYS`）；(b) 既有测试对精确键集合的断言 26 处（`tests/test_spec_pipeline.py` 8 处：715/718/724/727/1489/1495/1498/1841/1844；`tests/test_structural_invariants.py` 18 处：8/492/496/500/522/526/557/558/559/562/566/582/606/607/608 等）——本 change 不触碰这些断言，作为"未改动 `RESULT_REQUIRED_KEYS`"的确定性核验依据（任务收尾时重跑这条命令，行数与匹配集合应与本次枚举逐字一致）。
+
+```
+$ rg -n "_TEST_PATH_RE" --type py
+35:_TEST_PATH_RE = re.compile(r"(?:^|[/_.\-])(test|tests|spec|specs)(?:[/_.\-]|$)", re.IGNORECASE)
+158:    return any(_TEST_PATH_RE.search(f) for f in files)
+```
+2 处，均在 `src/npc/spec_report.py`。本 change 检出模块**只读复用**该正则（import 或原样复制常量定义，取舍见任务 1），不修改 `spec_report.py` 本体。
+
+```
+$ rg -n "def record_implement|def record_fix" --type py
+```
+匹配 2 处：`src/npc/pipeline.py:1822`（`record_implement`）、`src/npc/pipeline.py:2002`（`record_fix`）——本 change 的两个硬门插入点，逐项落地见任务 3。
+
+```
+$ rg -n "def _do_phase_enter" --type py
+```
+匹配 1 处：`src/npc/pipeline.py:253`——`implement` phase 的 `phase_enter_head` 捕获点，见任务 2。
+
+```
+$ rg -n "categories_scanned=|regressions_added=" plugins/agent-spine/agents/spine-coder.md
+```
+匹配 1 处（第 53 行，fix 成功态 RESULT 行示例）；implement 成功态示例在第 48 行不含这两个字段。本 change 需在两处 RESULT 行示例（48 行 implement、53 行 fix）旁新增 `test_tampering_ack` 字段的条件必填说明，见任务 5。
+
+## 1. 检出算法模块
+
+- [ ] 1.1 新增失败测试（`tests/test_pipeline.py` 或新文件 `tests/test_test_tampering.py`，与实现模块同名）：给定旧版本文件文本（含 `test_a`/`test_b` 两个函数）与新版本文本（只剩 `test_a`），检出算法返回候选 `[{"path": "path", "qualified_id": "test_b", "signals": ["identifier-vanished"]}]`（键为 `(path, qualified_id)`，判据是集合差集，非函数数量差）
+- [ ] 1.1a 新增失败测试（**fix round 1 新增，见 finding F4**）：旧版本含 `test_a`/`test_b`，新版本删除 `test_a`、同时新增 `test_c`，函数总数量不变（2 → 2）→ 候选仍含 `test_a`（集合差集判据不受总数不变影响，新增测试不抵消候选）
+- [ ] 1.1b 新增失败测试（**fix round 1 新增，见 finding F2**）：同一文件内 `TestA::test_foo` 与 `TestB::test_foo` 并存，本轮删除 `TestA::test_foo`、保留 `TestB::test_foo` → 候选仅含 `(path, "TestA::test_foo")`，不误判 `TestB::test_foo`；`qualified_id` 对裸模块级函数（无所属类）取函数名本身，对类方法取 `ClassName::method_name`
+- [ ] 1.1c 新增失败测试（**fix round 2 新增，见 finding F1**）：构造场景中目标 `<commit>` 的 commit tree 内某测试函数完好，但检出执行时刻的工作树（通过在测试临时目录里额外写入未提交改动模拟）已将该文件内容改为不同状态（如已删除该函数）→ 检出结果 MUST 以 `<commit>:<path>` 的 commit tree 内容为准，不产生候选（验证快照来源是 `git show <ref>:<path>`，不是读工作树文件系统）
+- [ ] 1.2 新增失败测试：新版本 `test_a` 新增 `@pytest.mark.skip`（旧版本无此装饰器）→ 候选含 `(path, "test_a")`，`signals` 含 `"skip-added"`；`@pytest.mark.xfail` 同理
+- [ ] 1.3 新增失败测试：`test_a` 函数体内旧版本有 3 条顶层 `assert`，新版本只剩 1 条 → 候选含 `(path, "test_a")`，`signals` 含 `"assert-decreased"`；assert 数量不变或增加 → 不产生候选
+- [ ] 1.3d 新增失败测试（**fix round 2 新增，见 finding F2**）：`test_a` 函数体内旧版本有 2 条 assert 分别位于 `if`/`for` 控制流块内部，新版本只剩其中 1 条（仍在控制流块内）→ 候选含 `(path, "test_a")`，`signals` 含 `"assert-decreased"`（验证控制流块内 assert 计入统计）
+- [ ] 1.3e 新增失败测试（**fix round 2 新增，见 finding F2**）：`test_a` 函数体内定义了一个嵌套 `def helper(): assert ...`（或 lambda），旧版本嵌套函数内有 2 条 assert、新版本只剩 1 条，但 `test_a` 自身直接出现的 assert 数量未变 → `test_a` 不产生候选（验证不递归进入嵌套函数/lambda 统计 assert）
+- [ ] 1.3a 新增失败测试（**fix round 1 新增，见 finding F3**）：`test_a` 同时新增 skip 装饰器且 assert 数量减少 → 只产生**一个**候选（键为 `(path, "test_a")`），`signals` 同时含 `"skip-added"` 与 `"assert-decreased"`，MUST NOT 产生两条独立候选
+- [ ] 1.4 新增失败测试：函数体内 assert 数量不变但断言表达式从 `==` 改为 `in`（语义放宽）→ **不产生候选**（显式验证 D-1"排除语义放宽"边界，防止实现范围蔓延）
+- [ ] 1.5 新增失败测试：新增的测试文件（旧版本不存在该文件路径）→ 不产生候选（无"既有"基线可比较）
+- [ ] 1.6 新增失败测试：非测试路径文件（不匹配 `_TEST_PATH_RE`）即使函数/assert 减少 → 不产生候选
+- [ ] 1.6a 新增失败测试（**fix round 1 新增，见 finding F6**）：文件路径命中 `_TEST_PATH_RE` 但扩展名非 `.py`（如 `tests/notes.md`）→ 不产生候选；反例：扩展名是 `.py` 但路径不命中 `_TEST_PATH_RE`（如 `src/npc/foo.py`）→ 同样不产生候选。两个条件必须同时满足才落入检测范围
+- [ ] 1.7 新增失败测试：旧版本或新版本源码 `ast.parse` 失败（语法错误）→ 该文件返回 `unverifiable`，不产生候选、不视为违规；**MUST NOT** 存在任何正则兜底路径（**fix round 1 明确，见 finding F5**：解析失败没有例外分支，实现中不得出现"AST 失败后改用正则提取"的逻辑）
+- [ ] 1.8 落地检出算法模块（函数名/文件落点由实现时按仓库既有组织风格选定，复用 `spec_report.py::_TEST_PATH_RE` 常量并附加 `.py` 扩展名判定，MUST NOT 重新定义一份不同正则；候选数据结构以 `(path, qualified_id)` 为唯一键，`signals` 为该键命中的信号类型集合）
+- [ ] 1.9 运行 1.1-1.7（含 1.1a/1.1b/1.3a/1.6a）新增测试全量确认通过
+
+## 2. `implement` phase 基线捕获：`phase_enter_head`
+
+- [ ] 2.1 新增失败测试（`tests/test_pipeline.py`）：`_do_phase_enter(p, seq, "implement")` 首次调用后，`state.json` 中 `phases["implement"]["phase_enter_head"]` 等于该次调用时 `git rev-parse HEAD` 的输出
+- [ ] 2.2 新增失败测试：`git rev-parse HEAD` 执行失败（如非 git 仓库，可用 monkeypatch 模拟 subprocess 失败）时，`phase_enter_head` 字段不写入或写入 `None`，`_do_phase_enter` 本身不抛异常、不阻断 phase enter
+- [ ] 2.3 新增失败测试（**fix round 1 反转，见 finding F7**——上一轮此处要求"按新一次 HEAD 覆盖"经 review 判定为漏洞：若篡改 commit 已产生且首次 record 因缺申报被拒，重入后基线被重置为已包含篡改的新 HEAD，会让下一次扫描候选为空、绕过硬门）：同名 `implement` phase 被重新进入（超时重派、或因本硬门拒绝装订后的重交）时，若 `phase_enter_head` 已存在非空值，`_do_phase_enter` MUST NOT 用重入时刻的新 `git rev-parse HEAD` 覆盖它——保留原值
+- [ ] 2.3a 新增失败测试（**fix round 1 新增，见 finding F7**）：`phase_enter_head` 当前为空（2.2 场景，此前捕获失败降级为 `unverifiable`）时，phase 重入 MUST 允许重新尝试捕获（这是覆盖的唯一合法情形，因为空值不构成"已建立可能被绕过的基线"）
+- [ ] 2.3b 新增失败测试（**fix round 1 新增，见 finding F7**，端到端复现）：`phase_enter_head=H0` 首次捕获；coder 产生篡改 commit `C1`（某测试标识消失）；`record_implement` 检出候选非空但 `test_tampering_ack` 缺失，装订被拒绝，`phase_enter_head` 保持 `H0`；phase 重入后 coder 未修复直接重交 `C1`（或在其上继续产生 `C2`）；再次 `record_implement` 时，检出区间仍为 `H0 → 当前 commit`，此前的候选（`C1` 中消失的测试标识）MUST 仍出现在候选集合中，不因重入而消失
+- [ ] 2.4 落地 `_do_phase_enter` 对 `phase == "implement"` 的 `phase_enter_head` 捕获逻辑（仅在字段不存在或为空时写入），确认不与 `change-wall-clock-budget` 已落地的 `attempt`/`prior_attempts_duration_ms` 字段写入产生冲突（同一段 `mutate()` 内追加，非互斥覆盖）
+- [ ] 2.5 运行 2.1-2.3（含 2.3a/2.3b）新增测试全量确认通过
+
+## 3. `record_implement` / `record_fix` 装订前硬门
+
+- [ ] 3.1 新增失败测试：`record_implement` 在 commit 存在性/祖先链核验通过、真实复跑（若启用）通过之后，若检出候选集合为空 → 正常走 `status="done"` 装订，不要求 RESULT 行含 `test_tampering_ack`
+- [ ] 3.2 新增失败测试：检出候选集合非空，RESULT 行不含 `test_tampering_ack` → `record_implement` 返回 `{"ok": False, "error": "test-tampering-undeclared", "candidates": [...]}`，`_do_phase_exit(status="failed", ...)`，候选列表含每项 `{"path", "qualified_id", "signals"}`
+- [ ] 3.2a 新增失败测试（**fix round 1 新增，见 finding F1/F3**）：候选集合非空，RESULT 行含 `test_tampering_ack=<某个不等于 npc 预计算路径的值>`（或指向不存在的文件、或文件内容不是合法 JSON）→ 视为全部候选未覆盖，拒绝装订，`candidates` 列出全部候选
+- [ ] 3.3 新增失败测试：候选集合非空，`test_tampering_ack` 指向的 JSON 文件存在且合法，但只覆盖部分候选（如漏了其中一个 `(path, qualified_id)`）→ 同样拒绝装订，`candidates` 只列出**未被覆盖**的那部分（已申报的不重复列出）
+- [ ] 3.4 新增失败测试：候选集合非空，JSON 声明覆盖全部候选键，但某一条 `reason` 或 `replacement_coverage` 为空字符串 → 该条视为未覆盖，同 3.3 路径拒绝
+- [ ] 3.4a 新增失败测试（**fix round 1 新增，见 finding F3**）：某候选同时命中 `skip-added` 与 `assert-decreased` 两个信号，JSON 中只有一条以该候选 `(path, qualified_id)` 为键、三要素齐全的声明 → 视为该候选已完整覆盖（不要求按信号数量拆分多条声明）
+- [ ] 3.5 新增失败测试：候选集合非空，JSON 声明完整覆盖且每条 `reason`/`replacement_coverage` 齐全 → 正常装订通过（`status="done"`），npc 不校验其内容的合理性（只要非空字符串即通过）
+- [ ] 3.6 新增失败测试：`record_fix` 对应 3.1-3.5（含 3.2a/3.4a）的等价场景（复用 `implement_commit`/前一 fix 轮 `commit` 作为区间起点，而非 `phase_enter_head`；ACK 文件路径为 `round-{N}.test-tampering-ack.json`）
+- [ ] 3.7 新增失败测试（**情形 1：基线从未建立**）：候选检出所用区间起点字段本身为空（如 `implement` 的 `phase_enter_head` 因 2.2 场景未写入）→ 该轮检出整体降级为 `unverifiable`（不产生候选、不阻断装订），与既有 `_diff_touches_tests` 的"缺数据不误报"先例一致
+- [ ] 3.7a 新增失败测试（**fix round 2 新增，情形 2：基线已建立但对象不可达，见 finding F4**）：区间起点字段持有一个非空 commit 引用，但该 commit 对象在当前仓库中不可达（monkeypatch 模拟 `git cat-file -e`/等价探测非零退出）→ `record_implement`/`record_fix` MUST 拒绝装订（`status="failed"`），错误 reason 区别于 `test-tampering-undeclared`（如 `test-tampering-range-unreadable`），MUST NOT 当作候选集合为空放行
+- [ ] 3.7b 新增失败测试（**fix round 2 新增，见 finding F4**）：区间起点与终点均为非空 commit，但 `git diff --name-only <base>..<commit>` 执行非零退出（monkeypatch 模拟）→ 同 3.7a 路径拒绝装订，MUST NOT 静默按空候选集放行
+- [ ] 3.7c 新增失败测试（**fix round 2 新增，见 finding F4**）：变更名单中某文件依状态本应能在 `<base>` 或 `<commit>` 端读取到快照，但对应 `git show <ref>:<path>` 执行失败（非"新增文件旧端合法缺失"的正常情形，如 monkeypatch 模拟对象缺失/权限错误）→ 同 3.7a 路径拒绝装订
+- [ ] 3.7d 新增失败测试（**fix round 2 新增，见 finding F4，反例**）：新增测试文件（旧端本不存在，diff 状态为 Added）→ 旧端 `git show` 对该文件"失败"是预期的正常情形，MUST NOT 触发 3.7c 的 fail-closed 路径，该文件仍按既有"新增文件不产生候选"规则处理
+- [ ] 3.8 落地 `record_implement` 装订前调用检出算法 + 申报核验，插入点在 `_should_rerun_tests` 复跑通过之后、`_do_phase_exit(status="done")` 之前；核验逻辑按 `(path, qualified_id)` 同时作为候选唯一键与 JSON 声明匹配键；区分「区间信息缺失（3.7，降级放行）」与「区间已确定但读取失败（3.7a/3.7b/3.7c，fail-closed 拒绝）」两条路径，不得合并实现
+- [ ] 3.9 落地 `record_fix` 同等插入点（含 3.7a/3.7b/3.7c/3.7d 等价场景）
+- [ ] 3.10 运行 3.1-3.7（含 3.2a/3.4a/3.7a/3.7b/3.7c/3.7d）新增测试全量确认通过
+
+## 4. `test_tampering_ack` 字段：路径预计算与 JSON 声明校验
+
+（本节 **fix round 1 全面重写**，见 finding F1：上一轮内联 `path:func:reason` 格式已判定为结构性缺陷，改用「RESULT 字段携带 npc 预计算路径 → coder 写 JSON 文件」模式，与既有 `summary=<路径>` 同构。）
+
+- [ ] 4.1 新增失败测试（`tests/test_templates.py` 或等价）：渲染 `implement` prompt 时，`base = _paths.base_for(...)` 同一处逻辑计算出 `ack_path = f"{base}/test-tampering-ack.json"`，并作为 `ACK_PATH` Runtime Variable 出现在渲染出的 prompt 文本中，与 `SUMMARY_PATH` 相邻
+- [ ] 4.2 新增失败测试：渲染 `fix-rN` prompt 时，`ack_path = f"{base}/round-{round_n}.test-tampering-ack.json"`，同样作为 `ACK_PATH` 出现
+- [ ] 4.3 新增失败测试：`_parse_result_line` 对含 `test_tampering_ack=<ack_path 绝对路径>` 的 RESULT 行正确切出该字段的原始字符串值（复用既有 `key=value` tokenize，路径本身不含空格，不需要新解析器）
+- [ ] 4.4 新增失败测试：给定候选集合与一个合法 JSON 文件（内容为数组，元素含 `path`/`qualified_id`/`reason`/`replacement_coverage` 四字段），核验函数正确判定"是否逐项覆盖"，返回未覆盖候选列表（含候选键与信号信息，不含已覆盖项）
+- [ ] 4.5 新增失败测试：JSON 文件内容不是数组、或元素缺字段、或文件本身不是合法 JSON（`json.loads` 抛异常）→ 核验函数将全部候选判定为未覆盖，不抛出未捕获异常
+- [ ] 4.6 确认 `RESULT_REQUIRED_KEYS["implement"]`/`["fix"]` **不变**（本 change 不将 `test_tampering_ack` 加入无条件必需键集合，任务 0 落点清单的 26 处既有测试断言应保持全绿，不需要修改）
+- [ ] 4.7 落地 `ACK_PATH` 路径预计算（`templates.py`）与 JSON 声明读取/校验辅助函数（与检出模块同处或紧邻，供任务 3 的核验逻辑调用）
+- [ ] 4.8 运行 4.1-4.5 新增测试 + 任务 0 落点清单的 `RESULT_REQUIRED_KEYS` 相关 26 处既有测试，全量确认通过
+
+## 5. coder 契约文案
+
+- [ ] 5.1 `plugins/agent-spine/agents/spine-coder.md` 第 48 行（implement 成功态 RESULT 行示例）与第 53 行（fix 成功态 RESULT 行示例）旁新增 `test_tampering_ack` 字段说明（**fix round 1 更新格式，见 finding F1**）：字段仅在 npc 检出候选存在时必需；值是 prompt 中 `ACK_PATH` Runtime Variable 给定的确定性绝对路径（不是内联文本）；coder 需在该路径写一个 JSON 数组，每个元素含 `path`/`qualified_id`/`reason`/`replacement_coverage` 四字段（`qualified_id` 格式 `ClassName::method` 或裸函数名）；候选集合为空时不需要写该文件，也不需要出现该 RESULT 字段
+- [ ] 5.2 确认契约文案与 `coder-no-stub-guardrails` 既有 Guardrails 段落表述不冲突、不重复定义同一约束（本 change 是新增确定性层，不改写既有 prompt 层文案）
+
+## 6. spec.md（本 change 新能力的规格化描述）
+
+- [ ] 6.1 撰写 `openspec/specs/coder-test-tampering-gate/spec.md`（write 轮同批产出，见该文件）
+- [ ] 6.2 `openspec validate coder-test-tampering-gate --type change --strict` 通过
+
+## 7. 全量回归
+
+- [ ] 7.1 `uv run pytest -q` 全量通过（含 1-6 全部新增测试与既有 1200+ 测试无回归）
+- [ ] 7.2 `rg -n "RESULT_REQUIRED_KEYS" --type py | wc -l` 与任务 0 落点清单枚举结果（32）比对：若数值有变化，须能逐项解释差异来源（例如新增测试文件贡献的匹配行）

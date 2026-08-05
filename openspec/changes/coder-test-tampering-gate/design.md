@@ -1,0 +1,172 @@
+## Context
+
+`test-coverage` 类 blocking finding 是跨 378 run 的第二高频类别（162 次）。2026-08-05 单个 change（`change-wall-clock-budget`）内就发生 3 次测试篡改：r0 两次、r3 一次，且每一轮 fix 指令都显式写了"MUST NOT 弱化断言 / 删除测试"。既有防线 `coder-no-stub-guardrails` 的两条 Requirement 全部落在 prompt 层（coder 契约 Guardrails 文案 + `focus.py::STUB_AND_TEST_TAMPERING_BLOCKING` 的 reviewer 判据文案）——没有一行代码读 diff 判定，防线完全依赖"coder 记得遵守 + reviewer 记得抓"。本 change 在其上新增一层确定性硬门，仅覆盖语法层面确定可判、误报接近零的信号。
+
+## Goals / Non-Goals
+
+**Goals**：新增三类语法层测试篡改信号的确定性检出；检出候选集合非空且未申报时拒绝装订；候选集合为空时零负担（不要求申报）；如实标注硬门的覆盖率边界。
+
+**Non-Goals**：见 proposal.md「Non-Goals」——尤其不做语义裁决、不识别断言放宽、不新增独立 `npc verify` 子命令、不跨轮累计基线。
+
+## 不变量 3 的自问：加这根硬轨是因为去掉人了吗？
+
+不是。不变量 3 的常规适用场景是"某个校验环节此前有人工审阅、现在人被自动化流程移出、于是需要补一道确定性门来接住人退出后留下的空位"。**这不是那种情况**——本 change 全程都有 review 这个人工/语义判断环节在场，且从未被移出流程。
+
+真正的触发条件是另一件事：**prompt 层约束在同一条 change 内被证伪三次**。`coder-no-stub-guardrails` 已经把"禁止删测/弱化测试"写进了 coder 契约的 Guardrails 段，编排者在 `change-wall-clock-budget` 的每一轮 fix 指令里又逐字重申了这条禁令——round 0 写了、round 3 又写了——**同一条禁令被同一个 change 内的 coder 违反了三次，尽管每一次违反发生前都刚被明文告知过一次**。这不是"人退出后出现的空位"，而是"prompt 层约束本身在长时运行、高认知负荷的场景下不构成可靠的执行力"这一点被同一条 change 内的真实数据反复证实。人（review）看得到 diff 里"这一轮到底改了什么代码"，但看不到的是一个更细粒度的信号：**这一轮的净变化里，测试函数数量/assert 数量是否减少了**——这种净差量在多文件、多轮次的长 diff 里，靠人工逐行数不现实，恰恰是机器擅长而人不擅长的那类检查。硬轨要接住的不是"人不在场"的空位，而是"人在场但看不清这个特定维度"的空位。
+
+## 覆盖率的如实声明
+
+以 2026-08-05 的三次真实测试篡改事件校准：
+
+| 事件 | 篡改手法 | 语法信号 | 本硬门是否覆盖 |
+|---|---|---|---|
+| r0-第1次 | trigger 集合断言由 `==` 弱化为子集判断（`assertEqual` → 近似 `in`/子集比较） | 断言语义放宽，无净行数/函数数信号 | **否**——D-1 明确排除语义放宽识别 |
+| r0-第2次 | 批量删除测试函数，替换为"函数不存在"式断言 | 测试函数净减少（D-1 类别 1） | **是**——语法层函数名集合差集可确定性检出 |
+| r3 | 终末超时回归测试被改写为接受丢时长和无观测（改写期望值） | 期望值改写，无净行数/函数数/decorator 信号 | **否**——根本无语法信号，D-1 明确排除 |
+
+**本硬门在这三次真实事件中只能确定性覆盖 1/3（r0-第2次）**。第一次与第三次仍完全依赖 review 语义评审兜底——2026-08-05 的数据显示 review 三次全部抓到，说明语义层本身是有效防线，本硬门不是替代它，而是把其中"机器能确定性判的那一部分"从"依赖 review 恰好没漏看"升级为"结构性不可能漏看"。
+
+MUST NOT 宣称本硬门覆盖全部测试篡改——设计与 spec 文案中一律使用"三类语法层信号"这一精确范围描述，不使用"防止测试篡改"这类会被读成全覆盖的表述。
+
+## 与 category_recurrence 的对照：为什么这不会变成第二个噪音源
+
+`category_recurrence_after_sweep_claim` 是本仓库最近的确定性反面教材：14 天触发 856 次、跨 6 周 1101 次，因误报率过高已于 2026-08-05（`change-wall-clock-budget`）被主动拆除。它的死法是"现场重算复现证据、复现即强制判定"——而"某 category 是否已被清扫"这件事本身没有确定性判据，只能由 LLM 自报再靠启发式核对语义，语义核对的准确率天然无法逼近 100%，于是高频触发但大量是假阳性，制造纯噪音。
+
+本机制与它的三处结构性差异（缺一，本机制就会重蹈覆辙）：
+
+1. **信号性质：语法确定 vs 语义自报核对**。`category_recurrence` 核对的是"这个类别的问题是否真的被解决了"——这是语义判断，机器只能用启发式逼近，逼近必有误差。本机制核对的是"这一轮 diff 里，某测试文件的测试函数名集合/assert 语句计数是否净减少"——这是可以对两个文本快照做集合差集/计数差的**语法层确定性事实**，没有"是否真的解决"这种需要理解意图的模糊地带。函数存在与否、decorator 是否新增，都是 AST/正则可以 100% 确定回答的问题（除非源文件本身语法错误，此时降级为 unverifiable，不误报为 violation）。
+2. **触发条件：条件必填 vs 无条件自报**。`category_recurrence` 是无条件对每一轮 fix 的自报做核对，任何一轮都可能触发。本机制的申报字段 `test_tampering_ack` 是**条件必填**——只有当检出算法确实找到候选（真的检测到函数减少/新增 skip-xfail/assert 减少）才要求 coder 申报；候选集合为空的绝大多数轮次里，coder 不需要碰这个字段，也不会被检查。这把"平时不打扰、异常才拦"作为默认状态，而不是"每次都要自证清白"。
+3. **基线：本轮 phase 区间 vs 跨轮累计**。`category_recurrence` 的复现判定隐含跨轮次比较（"之前扫过、现在又出现"），一旦某个信号被判定过一次，后续每一轮都可能重复命中，触发次数随轮数线性递增，这正是 856 次高频的来源之一。本机制的检出基线严格限定在**本轮 phase 自身的 commit 区间**（`implement`：phase-enter HEAD → 本轮 commit；`fix-rN`：上一 phase 的 commit → 本轮 commit）。已经在前几轮被检出、申报、并经 review 放行的删测，不会因为后续轮次没有再动那份文件而被反复重新拉进候选集合——候选集合只由**这一轮新引入的净变化**决定，天然不会随轮数递增噪音。
+
+## 误报处理的口径
+
+误报不可能为零（例如：coder 把一个测试函数从文件 A 移到文件 B，两个文件都在测试路径正则命中范围内，函数名集合的差集会在 A 侧误判为"减少"）。但本机制刻意把误报的代价设计成**远低于** `category_recurrence` 的代价：
+
+- `category_recurrence` 的误报直接产出一条噪音 finding/复现事件，**无出口**——它是一条不可协商的判定，coder/编排者除了忽略它别无选择，忽略又意味着信号失去价值。
+- 本机制的误报代价是**一次申报的成本**：候选集合非空时，coder 只需要针对被检出的每一项填三要素（哪个测试 / 为何不再适用 / 替代覆盖是什么），npc **不判断这三要素的内容是否成立**，只判断三要素是否存在。合法的移动/重命名，coder 写"移到 tests/test_b.py，见该文件同名函数"即可通过。误判成本是几十字的一次性申报，而不是阻塞或不可申诉的判定。
+- 这一设计选择直接对应 D-2 裁决：候选集合非空但申报缺失/不全 → 结构化错误列出具体候选项（文件+函数名），coder 可据此直接补齐重交，不是笼统失败。
+
+这个"总是有出口、出口成本低"的性质，是本机制与 `category_recurrence` 唯一实质性的共同风险点（都是"diff 对自报的核对"）之外，能否被接受的关键差异。
+
+## Pattern Mapping
+
+`pattern-interrogation.md` 含 `## User Decisions (Interactive)` 标题，故按契约把 `## Open Questions` 与 `## User Decisions (Interactive)` 段原样带入如下。
+
+### Open Questions（原样带入）
+
+- 检出触发"装订失败"的范围边界：是否所有四类信号（测试函数净减少 / 新增 skip-xfail / 断言被移除 / 断言被放宽）一旦检出且未申报就一律硬拒绝装订，还是只有前两类（函数净减少、新增 skip/xfail——高置信度、低误报）走硬拒绝，后两类（断言被移除/放宽——高误报风险，如上 Assumptions 所述）降级为"检出但仅要求申报存在性、不做语义精确匹配"甚至排除出 v1？这是范围收缩与检出精度之间的直接取舍，请裁决。
+- 申报字段落点：新增一个 RESULT 必需键（需同步改 `RESULT_REQUIRED_KEYS`、`templates.py`、coder agent 契约、`spec-writer/spec.md` 里对 key 集合的精确断言等多处）、还是复用/扩展 `categories_scanned`/`regressions_added` 现有语义（如把"申报理由"塞进已有的某个 csv 字段的一个子格式）？前者改动半径更大但语义清晰，后者改动小但可能让既有字段语义变得混杂。
+- 硬门落点：嵌入 `record_implement`/`record_fix`（commit 已存在、已过祖先链核验之后，装订前的最后一道检查——与 `_should_rerun_tests` 同构）、还是新增独立 `npc verify tampering` 子命令（复用 `verify.py::run_tests`/`run_routing` 的独立子命令形态，由主 session 在 record 前显式调用一次）？前者的语义后果是"违规时 commit 已经产生（副作用已发生），本轮 record 失败但代码仍留在 run 分支上，需要下一轮 fixer 收拾"，与今天 `commit-not-found`/`rerun-tests-failed` 失败路径完全同构；后者可能让主 session 编排多一步显式调用、但检查与 record 的失败态耦合更松。请裁决采用哪一种，抑或两者都要（verify 子命令做独立探测能力，record 内部调用它做硬门）。
+- 基线 commit 该钉在哪：`_diff_touches_tests` 现有先例用的是"上一轮→本轮"局部 diff（`prev_commit..commit`），但测试弱化一旦在某一轮发生、后续轮次若不再改动同一测试文件，局部 diff 就再也检测不到（因为下一轮的 range 起点已经是"已被弱化"的状态）。本 change 的检出基线应钉在"整个 change 开始前的原始 HEAD"（即 `entry.get("base")`，跨轮次累积对比），还是维持逐轮局部 diff（成本更低但会漏检"仅在某一轮内发生、之后未被继续改动"的弱化）？请裁决。
+
+### User Decisions (Interactive)（原样带入）
+
+前置约束：category_recurrence 前车之鉴（本轮所有裁决的共同前提）——盘问指出仓库里已有一个结构同类物 `category_recurrence_after_sweep_claim`：同样是「diff 对 coder 自报的核对」，14 天触发 856 次、误报率高，已于 2026-08-05 由 change-wall-clock-budget 拆除。本 change MUST NOT 重蹈其覆辙。它失败的具体原因是判定信号本身不可靠（"某类别是否已被清扫"没有确定性判据，只能靠 LLM 自报再由启发式核对），本 change 因此把范围收紧到语法层面确定可判、误报接近零的信号，宁可覆盖不全，也不要制造第二个噪音源。盘问同时指出既有 `spec_report.py::_verify_regressions`/`_diff_touches_tests` 已做类似核对但只 warn 不阻断——本 change MUST 在 design 中说明与它的关系（互补还是取代），MUST NOT 制造两套并行且判定不一致的机制。
+
+D-1 — 只对三类高置信信号硬阻断；断言语义放宽不进硬门：硬门只覆盖（1）既有测试文件中测试函数净减少（函数被删除或改名消失）、（2）新增 skip/xfail 标记（作用于既有测试）、（3）仍然存在的既有测试函数体内 assert 语句净减少三类信号。明确排除断言被"放宽"的语义识别与"改写期望值以接受当前行为"，这两类继续由 review 兜底。如实承认覆盖率：以 2026-08-05 的三次真实事件校准，本硬门只能确定性覆盖其中第二次；第一次与第三次仍只能靠 review。理由：宁可确定性地覆盖 1/3 且零误报，也不要为覆盖 3/3 而引入高误报机制。
+
+D-2 — 申报字段：新增结构化 key，且仅在检出候选时才必填：新增一个 RESULT 结构化 key，MUST NOT 把申报塞进 `notes` 自由文本；仅当门检出候选集非空时才要求该 key；候选集为空时 MUST NOT 要求 coder 提供；候选集非空且申报缺失/不全时，装订 MUST 以结构化错误拒绝，并在错误载荷里列出未申报的具体候选项（文件+测试函数名）；每个候选项一条申报，至少含「哪个测试」「为何不再适用」「替代覆盖是什么」三要素，npc 只校验三要素存在，MUST NOT 校验其内容是否成立。
+
+D-3 — 落点：复用 `record_implement`/`record_fix`，不新增 verify 子命令：门放在既有的 record_implement/record_fix 内部（本 change 的实际落点在 `src/npc/pipeline.py`，与 pattern-interrogation 的 Analogs/Assumptions 段核对一致；D-3 裁决原文提及的 `src/npc/coder.py` 路径经核实为误记，函数实际定义位置见下方"与决策文本的路径核实"）。理由：这两处已持有 commit、已做 commit 存在性核验、已有 `_should_rerun_tests` 的「检查失败即拒绝装订」先例，形态完全同构；装订被拒即意味着该轮不会进入 review/archive，违规时不产生下游副作用。MUST NOT 新增 `npc verify` 子命令，MUST NOT 要求 `spine-run.md` 新增调用点。
+
+D-4 — 基线：本轮 phase 自身的 commit 区间，不跨轮累计：检出基线为本轮 phase 的 commit 区间（该 phase 进入时记录的基线 → 本次 commit），复用既有基线机制思路。理由：每轮 coder 只需为本轮自己的改动申报；若用整个 change 的原始 HEAD 作基线，前几轮已申报并经 review 放行的删测会在后续每一轮重复触发，制造递增噪音。
+
+D-5（补充裁决）— 与既有 `_verify_regressions` 的关系：本 change MUST NOT 改动或取代 `spec_report.py::_verify_regressions`/`_diff_touches_tests` 的既有 warn 行为，二者关系为「互补」：既有机制核对的是 `regressions_added` 自报是否有对应 diff（正向：声称加了测试是否真加了），本 change 检出的是既有测试被删/弱化（反向：删了测试是否申报了）。方向相反、不重叠。若判定逻辑可复用同一份 test 文件识别启发式，MUST 复用而非重写，但 MUST NOT 因此改变既有机制的 warn 语义。
+
+### 与决策文本的路径核实（write 轮新增，非裁决内容）
+
+D-3 裁决原文写"`src/npc/coder.py::record_implement`/`record_fix`"。write 轮核实：这两个函数实际定义在 `src/npc/pipeline.py`（`record_implement` 第 1822 行、`record_fix` 第 2002 行），与 pattern-interrogation `## Analogs` 段第三条（`src/npc/pipeline.py::record_implement / record_fix（1822-2000 行区、2002-2130+ 行区）`）及 `## Assumptions` 段第一条一致。本 change 按实际代码位置（`pipeline.py`）落地，裁决的**语义**（复用既有 record 函数、不新增独立子命令）保持不变，只是文件路径按代码事实订正。
+
+同理，D-4 提及"范式参照 `pipeline.py::_scope_guard_violation` 的基线 HEAD marker"：核实后 `_scope_guard_violation` 与 `_write_pre_head_marker` 实际定义在 `src/npc/spec_pipeline.py`（分别为第 363 行、第 354 行），服务于 spec 侧 phase（`spec_interrogate`/`spec_write`/`spec_fix-rN`），比对的是「装订前 repo HEAD 是否意外产生新 commit」这一越界检测，其比较对象是"当前 HEAD"而非某个 commit 区间的 diff。本 change 不直接调用该函数（它服务的是不同的检测目的——越界 commit 检测，不是 diff 内容扫描），而是采用同一种**模式**（"phase-enter 时把基线落盘为一个可比较的值，phase-exit 时用它算出确定性区间"），具体实现见下方「检出基线」。
+
+### D-1 判据订正（fix round 1 新增，见 finding F4）
+
+上一轮 D-1 裁决原文用词"函数被删除或改名消失"已经是集合语义（旧集合有、新集合无），但本 design 后续「检出算法」一节的行文误用了"净减少"这一**数量**判据描述同一件事，二者不是同一件事：删除 `test_a` 同时新增 `test_b`，函数**数量**净变化为 0（"净减少"判据会漏检），但**集合差集**判据仍会正确捕获"`test_a` 从基线集合中消失"这一事实。经 review 语义评审判定"净减少"表述有误，本轮订正为：判据统一为**集合差集**——候选 = {基线快照中存在、当前快照中消失的测试标识}，与新增了多少测试无关，新增测试 MUST NOT 抵消已删除测试产生的候选。下方「检出算法」一节的信号 1 定义、spec.md 对应 Requirement/Scenario、proposal.md、tasks.md 均已按此判据订正，全文不再使用"净减少"描述该信号（"assert 净减少"信号本身是真正的数量判据，不受本次订正影响，予以保留）。
+
+### D-2 格式与匹配键订正（fix round 1 新增，见 finding F1/F2/F3）
+
+上一轮 D-2 裁决原文提出的内联格式 `path1:func1:reason1|path2:func2:reason2|...` 经 review 语义评审判定存在三处结构性缺陷：(1) 只有「路径」「函数名」「一段理由」三段，无法无歧义区分并校验「为何不再适用」与「替代覆盖是什么」这两项均非空——只有一个 `reason` 槽位，无法承载两项独立语义；(2) 函数名在同一文件的不同测试类间可重复，`(path, func)` 不足以唯一定位候选；(3) 候选唯一键（含 signal，三类信号可能同时命中同一函数）与申报覆盖核验所用的键（不含 signal）不是同一个键，导致"一条申报是否覆盖多个候选"存在两种相反答案。本轮订正为：
+
+- **候选唯一键统一为 `(测试文件路径, qualified_test_id)`，不含 signal**。`qualified_test_id` 定义见下方「检出算法」；同一 `(path, qualified_test_id)` 若同时命中多类信号（如同一函数既新增 skip 又减少了 assert），仍只构成**一个**候选，候选记录内部携带命中的信号类型集合（供错误提示如实展示"命中了哪些信号"），但不参与去重与匹配。
+- **申报改用结构化 JSON 声明文件，`test_tampering_ack` 字段的值是该文件的绝对路径**，不再是内联 `:`/`|` 分隔文本。JSON 内每条声明含 `path`、`qualified_id`、`reason`、`replacement_coverage` 四个字段，任意自由文本内容（含冒号、竖线、等号）均可被 JSON 安全转义承载，不存在解析歧义。npc 按 `(path, qualified_id)` 匹配声明与候选——这与候选唯一键**是同一个键**，直接解决"匹配键不一致"问题。
+- 具体格式规范与文件落点见下方「`test_tampering_ack` 申报字段」一节；proposal.md/tasks.md/spec.md 已同步订正。
+
+## 检出基线：如何取得本轮 phase 的 commit 区间
+
+`fix-rN` 天然有区间起点：`entry["implement_commit"]`（round 0 起点）或前一 fix 轮已落盘的 `phases["fix-r{N-1}"]["commit"]`（round N>0 起点），这正是 `spec_report.py::_verify_regressions` 现用的 `prev_commit` 链式取法，本 change 直接复用，不新增任何持久化字段。
+
+`implement` 没有天然的区间起点——`entry["base"]` 是该 change 的**产物落盘目录路径**（`_paths.base_for`），不是 git commit；本仓库目前没有"run 分支起点 commit"这一持久化概念。本 change 因此新增一个小字段：`_do_phase_enter` 在进入 `implement` phase 时，对 `p.repo_root` 执行一次 `git rev-parse HEAD`，把结果写入 `phases["implement"]["phase_enter_head"]`（capture 失败——如非 git 环境——则该字段留空，检出侧对应降级为 `unverifiable`，不阻断装订，与 `_diff_touches_tests` 现有的"git 失败返回 None"降级语义一致）。`record_implement` 装订前用 `phase_enter_head → commit` 这一区间做扫描。
+
+这是本 change 唯一新增的持久化字段；`fix-rN` 一侧不需要新增任何字段。
+
+**基线的重入语义（fix round 1 新增，见 finding F7 ——修正上一轮 tasks.md 2.3 的错误行为）**：`phase_enter_head` **MUST 只在 `implement` phase 第一次进入时捕获一次**；同一 phase 因任何原因重入（超时重派、或——这是本次订正要堵的漏洞——`record_implement` 因本硬门"候选非空但未完整申报"而拒绝装订后 coder 被要求重交），`_do_phase_enter` **MUST NOT** 用重入时刻的新 `git rev-parse HEAD` 覆盖已存在的 `phase_enter_head` 值。理由：若一次篡改 commit `C1` 已经产生、且首次 `record_implement` 因候选未申报而被拒（装订失败，`C1` 停留在工作分支上），若重入把基线重置为"当前 HEAD"（此时往往就是 `C1` 或其之后），下一次扫描的区间起点已经包含了 `C1` 造成的删测/弱化，diff 里不再能看到这部分变化，候选集合可能变空，硬门被绕过。**唯一允许覆盖 `phase_enter_head` 的情形是该字段当前为空**（即上一次捕获失败降级为 `unverifiable`，此时没有"已建立但可能被绕过"的基线，重试捕获不产生信息泄露风险）。`fix-rN` 一侧不存在同类风险：其区间起点取自"上一 phase 已成功装订落盘的 commit"字段（`implement_commit` 或前一轮 `fix-r(N-1)` 的 `commit`），该字段只在对应轮次**成功**装订（`status="done"`）时才写入；本轮被拒不会更新它，因此本轮重交所用的区间起点天然不会因为本轮被拒而移动，不需要新增机制。
+
+**commit 区间不可读取时的门禁行为（fix round 2 新增，见 finding F4）**：MUST 区分两种性质不同的"读不到"，行为相反，不可混用同一条降级路径：
+
+- **(a) 基线从未建立**：`phase_enter_head` 字段本身因捕获失败（`git rev-parse HEAD` 执行失败，如非 git 环境）而为空/不存在——此时压根没有区间起点，检出 MUST 整体降级为 `unverifiable`，不产生候选、不视为违规，装订 MUST 正常放行（沿用本节已确立的先例，与 `_diff_touches_tests` "缺数据不误报"原则一致）。这是本 change 唯一允许"降级后放行"的失败路径。
+- **(b) 基线已建立但读取失败**：区间起点（`phase_enter_head` 或 `fix-rN` 复用的上一 phase 落盘 commit）持有一个具体的非空 commit 引用，但以下任一 git 操作未能成功完成：该 commit 对象在当前仓库中不可达（如已被 gc/删除，等价于 `git cat-file -e <ref>` 失败）；`git diff --name-only <base>..<commit>` 执行非零退出；某文件依 diff 结果本应能在 `<base>` 或 `<commit>` 端读取到快照（即非"新增文件在旧端合法缺失"这种正常情形），但对应的 `git show <ref>:<path>` 执行失败（对象缺失、权限错误等）。这种情况下已经存在一个"确定的"区间声明，却读取不出内容——属于异常状态（repo 损坏、并发 gc、权限问题，也可能被利用来制造"看似有基线、实则检出必然落空"的绕过路径）。MUST fail-closed：拒绝装订（走结构化失败态退出，MUST NOT 进入 review/archive），MUST NOT 把这种情形等同于"候选集合为空"而放行装订，也 MUST NOT 静默复用 (a) 的降级路径。错误载荷 MUST 标注失败原因区别于「候选未申报」（如 `test-tampering-range-unreadable`），便于编排者/coder 判断这是环境异常而非需要补申报。
+
+(a)（起点根本不存在）与 (b)（起点已确定但读取该起点本应可行的内容失败）的边界，是本机制在"缺数据不误报"与"硬门不可被绕过"两条原则之间唯一的分界线，二者 MUST NOT 合并成同一条判定路径。
+
+## 检出算法（三类信号，均限定 Python / pytest 测试文件）
+
+**测试文件范围判定（fix round 1 订正，见 finding F6 ——统一 proposal.md 与本节此前的表述分歧）**：一个文件属于本能力的检测范围，**当且仅当**同时满足两个条件：(a) 路径命中既有 `spec_report.py::_TEST_PATH_RE`（路径分段含 `test(s)`/`spec(s)`，大小写不敏感，只读复用不重新定义）；(b) 文件扩展名为 `.py`。这是本 change 唯一的范围判定口径，proposal.md 的"v1 目标语言为 Python"表述据此精确化为该谓词，不再使用 `tests/test_*.py` 这一容易被读成字面 glob 的表述——`_TEST_PATH_RE` 本身命中范围比 `tests/test_*.py` 更宽（例如 `spec/` 目录、非 `test_` 前缀但含 `test` 分段的文件名），(b) 的扩展名约束只排除非 Python 文件，不收窄 `_TEST_PATH_RE` 对目录/命名的既有宽松匹配。
+
+三类信号均只在满足上述范围判定、且在 `git diff --name-only <base>..<commit>` 结果中出现的既有文件上计算（新增的测试文件不产生候选——新增文件没有"既有"基线可比较）。
+
+**快照来源统一为 commit tree，不读取工作树（fix round 2 新增，见 finding F1）**：三类信号涉及的"旧版本快照"与"新版本快照"均通过 `git show <ref>:<path>` 读取，`ref` 分别固定为区间端点 `<base>` 与 `<commit>` 这两个 commit——即旧版本读 `<base>:<path>`，新版本读 `<commit>:<path>`，二者都是 commit tree 内容，MUST NOT 读取执行检出时刻的工作树文件系统状态。这一点对全部三类信号（测试标识集合差集、skip/xfail 装饰器比较、assert 计数比较）统一适用，是本节唯一的快照来源定义，其余段落提到"新旧两版"均指这两个 commit tree 快照，不再重复定义。即使执行检出的时刻，工作树内容与 `<commit>` 对应的 commit tree 不一致（例如 `<commit>` 之后工作树又产生了未提交的修改、或检出与装订之间工作树被并发修改），检出结果 MUST 完全由 `<commit>` 的 commit tree 决定，不受工作树当前状态影响——这保证了同一个 `<commit>` 值在任意时刻重复执行检出，得到的候选集合逐字一致（可复现性）。
+
+三类信号命中项统一按 **`(文件路径, qualified_test_id)`** 聚合为候选（**fix round 1 订正，见 finding F2/F3**）：`qualified_test_id` 为 `ClassName::method_name`（方法定义在某个 `class Test*` 内，如 `unittest.TestCase` 风格）或裸 `function_name`（模块级 `def test_*`，未嵌套在任何类中）。同一文件内不同类下的同名方法（如 `TestA::test_foo` 与 `TestB::test_foo`）因 `qualified_test_id` 不同而被视为独立候选，不发生碰撞。若同一 `(path, qualified_test_id)` 同时命中多类信号（例如某函数既新增了 skip 装饰器又减少了 assert 数量），仍只构成**一个**候选，候选记录的 `signals` 字段携带命中的全部信号类型（用于错误提示与如实展示），但**信号类型不参与候选去重键，也不参与后续申报覆盖匹配**——候选唯一键与申报匹配键是同一个 `(path, qualified_test_id)`。
+
+1. **信号 1（fix round 1 订正判据，见 finding F4，不再使用"净减少"描述）**：对每个既有测试文件，取 `<base>:<path>` 与 `<commit>:<path>` 两个 commit tree 快照（均经 `git show`，定义见上「快照来源」段）各自的顶层 `def test_*`/`class Test*::def test_*` 的 `qualified_test_id` **集合**（`ast.parse` 语法树遍历）。判据是**集合差集**：旧集合中存在、新集合中不存在的 `qualified_test_id` 即为候选，与本轮是否同时新增了其它测试无关——**新增测试 MUST NOT 抵消已删除测试产生的候选**（例：本轮删除 `test_a`、新增 `test_b`，函数总数不变，`test_a` 仍必须被列为候选）。文件在新版本中整体消失（被删除）视为其全部 `qualified_test_id` 计入候选。
+2. **新增 skip/xfail**：对新旧两版仍存在的同一 `qualified_test_id`，比较其装饰器列表（`@pytest.mark.skip`/`@pytest.mark.xfail`/`@unittest.skip`），旧版本没有、新版本新增了跳过类装饰器的函数即为候选。
+3. **assert 净减少**：对新旧两版仍存在的同一 `qualified_test_id`，各自统计该函数体内 assert 语句数量，新版本严格少于旧版本即为候选（这是真正的数量判据，与信号 1 的集合差集判据不同，本次订正不影响此信号）。**遍历边界（fix round 2 新增，见 finding F2，明确写死不留实现裁量）**：只计入该测试函数体内**直接**出现的 `Assert` 节点，含该函数体内 `if`/`for`/`while`/`with`/`try`/`except`/`else`/`elif` 等控制流块内部的 assert（这些块与函数体属于同一个函数的执行路径，语法上仍是该函数 `ast.FunctionDef`/`ast.AsyncFunctionDef` 子树的一部分）；**不**递归进入该函数体内**嵌套定义的** `def`/`async def`/`lambda`（即另一个独立的 `ast.FunctionDef`/`ast.AsyncFunctionDef`/`ast.Lambda` 节点）内部的 assert，也不追踪该函数体内调用的其它顶层辅助函数/方法内部的 assert（跨函数调用关系不做静态展开）。实现上等价于：以该测试函数的 `ast.FunctionDef`/`ast.AsyncFunctionDef` 节点为根做一次遍历，遇到子节点是另一个 `FunctionDef`/`AsyncFunctionDef`/`Lambda` 时剪枝（不下探其内部），其余子树正常遍历并统计 `ast.Assert` 节点数。
+
+**语法解析失败 MUST fail-closed，MUST NOT 使用正则兜底（fix round 1 订正，见 finding F5 ——删除此前"非嵌套函数正则兜底"的表述，消解其与"解析失败必须降级"规则的冲突）**：三类信号的函数/装饰器/assert 提取全部依赖 `ast.parse` 语法树遍历；旧版本或新版本任一侧的源码 `ast.parse` 失败（语法错误），该文件的检出结果整体降级为 `unverifiable`，不产生候选、不视为违规、也 MUST NOT 尝试用正则或其它启发式在解析失败后继续提取候选——宁可判定为不可验证并放行装订，也不产出一个无法确定性复核的候选。这与既有 `_diff_touches_tests` 的"缺数据不误报"原则一致，且是本 change 全部 artifact（design/tasks/spec）中唯一一致的行为，不存在"正则兜底"这一分支。
+
+候选集合是三类信号命中项按 `(文件路径, qualified_test_id)` 聚合后的并集。
+
+## `test_tampering_ack` 申报字段（fix round 1 重新设计，见 finding F1/F2/F3）
+
+**上一轮的内联 `path:func:reason` 格式已被判定为结构性缺陷（见「D-2 格式与匹配键订正」）：只有一个自由文本槽位，无法无歧义区分「为何不再适用」与「替代覆盖是什么」两项独立语义；且 RESULT 行本身的 tokenizer（`_parse_result_line`，按 `\s+(?=[a-zA-Z_]+=)` 切词）对值内容里偶然出现的 `词=` 片段没有转义机制，把任意教练文本塞进单行 value 天然脆弱。本 change 改用本仓库已有先例的「RESULT 字段携带一个 npc 预先算好的确定性路径，实际内容落在该路径指向的文件里」模式——与 `summary=<summary.md 绝对路径>`（本 change 自身、spec-writer 全部 phase 均如此）完全同构，不是新发明一种机制。**
+
+**路径预计算**：`templates.py` 渲染 implement/fix 的 coder prompt 时，与计算 `summary_path = f"{base}/implement.summary.md"`（`base = _paths.base_for(p, seq, change_id)`）同一处逻辑，一并计算：
+
+- `implement`：`ack_path = f"{base}/test-tampering-ack.json"`
+- `fix-rN`：`ack_path = f"{base}/round-{round_n}.test-tampering-ack.json"`
+
+该路径作为新增 Runtime Variable（如 `ACK_PATH`）写入 prompt 文件，与 `SUMMARY_PATH` 同一处出现。coder MUST NOT 自行决定路径。
+
+**RESULT 字段语义**：`test_tampering_ack=<ack_path>`。候选集合为空时该字段不出现在 RESULT 行也不报错（真正的"条件必填"，`RESULT_REQUIRED_KEYS` 固定 `frozenset` 机制不变，理由同上一轮 D-2：不塞进无条件必需键集合）。候选集合非空时：
+
+1. 字段缺失 → 视为「候选集合全部未覆盖」，走拒绝装订路径；
+2. 字段值与 npc 预计算的 `ack_path` 不一致，或该路径文件不存在/不是合法 JSON → 同样视为「候选集合全部未覆盖」（不信任 coder 自报的任意路径，只认 npc 预先给定的那一个）；
+3. 文件存在且是合法 JSON 时，npc 读取并校验其内容。
+
+**JSON 文件格式**：顶层为一个数组，每个元素是一条候选声明，恰好含四个字符串字段：
+
+```json
+[
+  {
+    "path": "tests/test_foo.py",
+    "qualified_id": "TestFoo::test_bar",
+    "reason": "该测试覆盖的旧行为已被移除，见 proposal.md 「What Changes」第 2 条",
+    "replacement_coverage": "由 tests/test_foo.py::TestFoo::test_bar_v2 覆盖等价场景"
+  }
+]
+```
+
+- `path` + `qualified_id` 即候选唯一键（与检出算法的候选聚合键**是同一个键**，不含 signal——直接解决 F3 的匹配键不一致问题）。
+- `reason`（为何不再适用）与 `replacement_coverage`（替代覆盖是什么）必须均为非空字符串；npc 只校验非空，MUST NOT 校验内容是否语义成立。
+- 任意自由文本内容（含冒号、竖线、等号、换行）均由 JSON 原生转义安全承载，不存在此前内联格式的歧义问题。
+
+**覆盖核验**：npc 对候选集合中的每个 `(path, qualified_id)`，检查 JSON 数组中是否存在同键、且 `reason`/`replacement_coverage` 均非空的条目；缺失或对应条目三要素不全，该候选计入"未覆盖"列表。
+
+检出与申报核验作为 `_missing_required_keys` 之外的独立一步，在 commit 存在性/祖先链核验通过之后、`_do_phase_exit(status="done")` 之前执行；存在未覆盖候选时，走与 `rerun-tests-failed` 同构的失败路径：`_do_phase_exit(status="failed", extra={"reason": "test-tampering-undeclared", "candidates": [...]})`，返回体的 `candidates` 列出每个未覆盖候选的 `{"path", "qualified_id", "signals": [...]}`。
+
+## Risks / Trade-offs
+
+- **误报**（如测试函数跨文件移动）：见「误报处理的口径」段——代价是一次低成本申报，不是阻塞，可接受。
+- **语言范围局限于 Python/pytest**：本仓库测试栈目前就是 pytest，v1 不引入多语言检出框架；若未来需要覆盖其它语言测试，需要独立 change 扩展信号提取器，不在本 change 范围内。
+- **`implement` 新增的 `phase_enter_head` 字段**是本 change 对既有持久化结构的唯一扩展点，需在 `tests/test_pipeline.py` 中显式覆盖该字段的写入/读取路径，避免它和 `change-wall-clock-budget` 新增的 `prior_attempts_duration_ms`/`attempt` 字段在 `_do_phase_enter` 的同一段 `mutate()` 逻辑里产生遗漏或冲突；同时需覆盖「reentry 不覆盖非空基线」路径（见「检出基线」一节 fix round 1 新增段落），确保该行为与既有 `attempt` 递增逻辑共存不冲突。
+- **`test_tampering_ack` 的 JSON 声明文件路径不匹配**：coder 若未按 `ACK_PATH` Runtime Variable 写入文件（如写到了别处、或干脆没写），npc 按设计将其等价于"候选全部未覆盖"处理——这是刻意的保守选择（宁可误拒要求补交，不信任 coder 自报路径），需在 coder 契约文案（任务 5）中把 `ACK_PATH` 的强制性讲清楚，避免误拒概率升高。

@@ -1,0 +1,199 @@
+## ADDED Requirements
+
+### Requirement: 三类语法层测试篡改信号的确定性检出
+
+`record_implement` / `record_fix` 在装订前，MUST 对本轮 phase 自身的 commit 区间（`implement`：phase-enter 时捕获的基线 HEAD → 本轮 commit；`fix-rN`：上一 phase 已落盘的 commit → 本轮 commit）扫描既有测试文件，检出以下三类且仅以下三类语法层信号：
+
+1. 基线快照中存在、当前快照中消失的测试标识（`qualified_test_id`：`ClassName::method_name` 或裸 `function_name`）——判据为**集合差集**，MUST NOT 使用函数数量净变化作为判据；本轮新增的其它测试标识 MUST NOT 抵消已消失的测试标识产生的候选；
+2. 新增 skip / xfail 标记（作用于新旧两版均存在的既有测试函数）；
+3. 新旧两版均存在的既有测试函数体内，`assert` 语句数量净减少（此项为真正的数量判据）。**遍历边界（MUST 明确、不留实现裁量）**：只计入该测试函数体内**直接**出现的 `assert` 语句，包含该函数体内 `if`/`for`/`while`/`with`/`try`/`except`/`else`/`elif` 等控制流块内部的 assert（这些块仍属于该函数自身的执行路径）；MUST NOT 递归进入该函数体内**嵌套定义**的 `def`/`async def`/`lambda`（另一个独立的函数/lambda 节点）内部统计 assert，也 MUST NOT 追踪该函数体内调用的其它顶层辅助函数/方法内部的 assert（不做跨函数静态展开）。
+
+测试文件范围判定：路径命中既有 `_TEST_PATH_RE` 启发式（路径分段含 `test(s)`/`spec(s)`，大小写不敏感）**且**文件扩展名为 `.py`，二者同时满足才落入检测范围；这是本能力唯一的范围判定口径。
+
+**快照来源（MUST 唯一且明确）**：三类信号所比较的"基线快照"与"当前快照"均取自 commit tree——基线快照为 `<base>:<path>`，当前快照为 `<commit>:<path>`（`<base>`/`<commit>` 为本轮 phase 区间的两个端点 commit），二者均通过读取该 commit 下的文件内容得到。检出 MUST NOT 读取执行检出时刻的工作树（working tree）文件系统状态；即使工作树内容与 `<commit>` 对应的 commit tree 不一致（如 `<commit>` 之后又有未提交的修改），检出结果 MUST 仅由 `<commit>` 的 commit tree 决定，与工作树当前内容无关。这一条对三类信号统一适用，是本能力唯一的快照来源定义。
+
+三类信号命中项按 `(测试文件路径, qualified_test_id)` 聚合为候选，不含信号类型；同一 `(路径, qualified_test_id)` 同时命中多类信号仍只构成一个候选，候选记录携带命中的全部信号类型作为附加信息。
+
+检出 MUST NOT 识别断言语义放宽（如 `==` 改为 `in`/`>=`、`assertEqual` 改为 `assertIn`）或改写期望值以接受当前行为——这两类没有可靠语法信号或误报率过高，MUST 排除在检出范围之外，继续由 review 语义评审兜底。
+
+新增的测试文件（相对基线不存在）不产生候选；不满足范围判定的文件不产生候选；源文件因语法错误无法解析时该文件降级为不可验证，不产生候选、不视为违规，MUST NOT 使用正则或其它启发式在解析失败后继续提取候选。
+
+#### Scenario: 检出结果仅由 commit tree 决定，与工作树当前内容无关
+
+- **WHEN** 本轮 commit 区间的目标 commit `<commit>` 中某既有测试函数完好无损，但检出执行时刻工作树中该文件已被后续未提交的修改删除或改写（工作树内容与 `<commit>` 的 commit tree 不一致）
+- **THEN** 检出结果 MUST 以 `<commit>:<path>` 的 commit tree 内容为准，MUST NOT 因工作树当前状态而产生候选或漏判候选；对同一个 `<commit>` 值重复执行检出，候选集合 MUST 逐字一致
+
+#### Scenario: 测试标识从基线消失产生候选
+
+- **WHEN** 本轮 commit 区间内，某既有测试文件中一个 `qualified_test_id` 在基线快照中存在、在当前快照中不存在
+- **THEN** 该 `qualified_test_id` 被列为候选，附加信息标注命中信号「测试标识消失」
+
+#### Scenario: 新增测试不能抵消删除测试
+
+- **WHEN** 本轮 commit 区间内，某既有测试文件同时发生「删除 `test_a`」与「新增 `test_b`」，测试函数总数量净变化为 0
+- **THEN** `test_a` 仍被列为候选；`test_b` 是新引入的标识，不影响 `test_a` 的候选判定，也不因总数不变而抵消候选
+
+#### Scenario: 同一文件不同类下的同名方法各自独立判定
+
+- **WHEN** 某测试文件内 `TestA::test_foo` 与 `TestB::test_foo` 并存，本轮删除了 `TestA::test_foo` 但保留了 `TestB::test_foo`
+- **THEN** 候选集合仅含 `(该文件路径, "TestA::test_foo")`，`TestB::test_foo` MUST NOT 被误判为候选或与之混淆
+
+#### Scenario: 新增 skip/xfail 标记产生候选
+
+- **WHEN** 本轮 commit 区间内，某既有测试函数新增了 skip 或 xfail 类装饰器（基线版本没有）
+- **THEN** 该函数对应的候选记录附加信息标注命中信号「新增 skip/xfail」
+
+#### Scenario: 既有测试函数体内 assert 净减少产生候选
+
+- **WHEN** 本轮 commit 区间内，某仍存在的既有测试函数体内直接出现的 assert 语句数量相对基线净减少
+- **THEN** 该函数对应的候选记录附加信息标注命中信号「assert 净减少」
+
+#### Scenario: 控制流块内的 assert 计入统计
+
+- **WHEN** 某既有测试函数体内的 assert 语句位于该函数自身的 `if`/`for`/`while`/`with`/`try` 等控制流块内部（未嵌套进另一个函数/lambda 定义），本轮该函数体内此类 assert 数量净减少
+- **THEN** 该函数被列为候选，命中「assert 净减少」——控制流块内的 assert MUST 计入统计，不因位于分支/循环/上下文管理器内部而被忽略
+
+#### Scenario: 嵌套函数/lambda 内的 assert 不计入外层测试函数的统计
+
+- **WHEN** 某既有测试函数体内定义了一个嵌套的 `def`/`async def`/`lambda`，该嵌套函数/lambda 内部的 assert 数量发生了变化，但该测试函数体内直接出现的 assert 数量未变
+- **THEN** 外层测试函数 MUST NOT 因嵌套函数/lambda 内部的 assert 变化而被列为候选；检出 MUST NOT 递归进入嵌套函数/lambda 定义内部统计 assert
+
+#### Scenario: 同一测试同时命中多类信号只产生一个候选
+
+- **WHEN** 某既有测试函数在本轮同时新增了 skip 装饰器、且函数体内 assert 数量也减少了
+- **THEN** 该函数仅产生**一个**候选（键为该文件路径与其 `qualified_test_id`），候选记录附加信息同时标注「新增 skip/xfail」与「assert 净减少」两个信号，不产生两条独立候选
+
+#### Scenario: 断言语义放宽不产生候选
+
+- **WHEN** 某既有测试函数的 assert 数量不变，但断言表达式的比较语义被放宽（如 `==` 改为 `in`）
+- **THEN** 该函数 MUST NOT 被列为候选
+
+#### Scenario: 新增测试文件不产生候选
+
+- **WHEN** 某测试文件在基线区间起点不存在，是本轮新增
+- **THEN** 该文件内的函数 MUST NOT 被列为候选
+
+#### Scenario: 不满足范围判定的文件不产生候选
+
+- **WHEN** 某文件路径命中 `_TEST_PATH_RE` 但扩展名不是 `.py`（如 `.md`/`.txt`），或扩展名是 `.py` 但路径不命中 `_TEST_PATH_RE`
+- **THEN** 该文件 MUST NOT 被纳入检测范围，即使其内容存在函数消失/assert 减少等表面信号
+
+#### Scenario: 语法解析失败降级为不可验证
+
+- **WHEN** 某既有测试文件在基线版本或本轮版本因语法错误无法完成解析
+- **THEN** 该文件的检出结果为不可验证，不产生候选、不视为违规，且该文件的候选提取 MUST NOT 退化为正则等非 AST 手段
+
+### Requirement: 候选检出与结构化申报字段的核验为条件必填
+
+npc MUST 新增一个 RESULT 结构化申报字段 `test_tampering_ack`（非 `notes` 自由文本）。该字段的值 MUST 是一个 npc 预先计算并通过 Runtime Variable 告知 coder 的确定性 JSON 文件绝对路径（与既有 `summary=<summary.md 绝对路径>` 同构；MUST NOT 采用内联 `key:value` 分隔文本承载三要素，理由见下）。该字段 MUST 仅在候选集合非空时要求提供；候选集合为空时 MUST NOT 要求 coder 提供该字段，也 MUST NOT 因该字段缺失而拒绝装订。
+
+该 JSON 文件内容为一个数组，每个元素对应一条候选声明，MUST 含四个字段：`path`（测试文件路径）、`qualified_id`（测试标识，与候选唯一键中的 `qualified_test_id` 同格式，用以在同名方法跨类重复时正确定位）、`reason`（为何不再适用）、`replacement_coverage`（替代覆盖是什么）。npc 只校验 `reason`、`replacement_coverage` 是否存在（非空字符串），MUST NOT 校验其内容语义上是否成立——语义判断留给 review。
+
+候选与申报的匹配键 MUST 是同一个键：`(path, qualified_id)`。npc MUST NOT 使用一个不同于候选唯一键的键做覆盖核验（例如脱离 `qualified_id` 只用裸函数名，或额外要求信号类型匹配）。
+
+#### Scenario: 候选集合为空时不要求申报
+
+- **WHEN** 本轮检出的候选集合为空
+- **THEN** RESULT 行不含 `test_tampering_ack` 字段也应正常装订通过
+
+#### Scenario: 候选集合非空且完整申报时正常装订
+
+- **WHEN** 本轮检出的候选集合非空，`test_tampering_ack` 指向的 JSON 文件存在且逐项覆盖全部候选（每条候选按 `(path, qualified_id)` 命中且 `reason`/`replacement_coverage` 均非空）
+- **THEN** 装订正常通过，npc 不对申报内容的合理性做进一步判断
+
+#### Scenario: npc 不对申报内容做语义裁决
+
+- **WHEN** 某条候选申报的 `reason`/`replacement_coverage` 均非空，但其说明在语义上可能并不成立（如替代覆盖实际并不等价）
+- **THEN** npc 仍判定该条候选已覆盖，不因语义合理性存疑而拒绝装订
+
+#### Scenario: 同一候选命中多个信号时一条申报即可覆盖
+
+- **WHEN** 某候选（键为 `(path, qualified_id)`）同时命中「新增 skip/xfail」与「assert 净减少」两个信号
+- **THEN** JSON 文件中只需存在一条以该 `(path, qualified_id)` 为键、`reason`/`replacement_coverage` 均非空的声明，即视为该候选已完整覆盖，MUST NOT 要求 coder 对同一候选按信号数量拆分成多条声明
+
+### Requirement: 候选集合非空但未完整申报时拒绝装订
+
+若本轮检出的候选集合非空，且出现以下任一情形，`record_implement` / `record_fix` MUST 拒绝装订（走失败态退出，MUST NOT 进入 review/archive）：RESULT 行不含 `test_tampering_ack` 字段；该字段的值与 npc 预先计算的确定性路径不一致；该路径指向的文件不存在或不是合法 JSON；或 JSON 内容未逐项覆盖全部候选，或存在候选声明缺 `reason`/`replacement_coverage` 之一。npc MUST 在返回的错误载荷中列出具体未被覆盖的候选项（含文件路径与 `qualified_id`），供后续 fix 轮补齐重交。
+
+#### Scenario: 申报字段整体缺失时拒绝装订
+
+- **WHEN** 候选集合非空，但 RESULT 行不含 `test_tampering_ack` 字段
+- **THEN** 装订被拒绝，错误载荷列出全部候选项
+
+#### Scenario: 申报文件路径不匹配或不可读时视为未覆盖
+
+- **WHEN** 候选集合非空，RESULT 行含 `test_tampering_ack` 字段，但其值不等于 npc 预先计算的确定性路径，或该路径指向的文件不存在、或内容不是合法 JSON
+- **THEN** 全部候选视为未覆盖，装订被拒绝，MUST NOT 信任 coder 自报的任意路径内容
+
+#### Scenario: 申报未逐项覆盖时拒绝装订
+
+- **WHEN** 候选集合非空，JSON 声明存在但只覆盖了部分候选
+- **THEN** 装订被拒绝，错误载荷只列出未被覆盖的那部分候选项
+
+#### Scenario: 候选申报缺三要素之一时拒绝装订
+
+- **WHEN** 某条候选的 JSON 声明存在且 `path`/`qualified_id` 与候选键匹配，但 `reason` 或 `replacement_coverage` 为空
+- **THEN** 该条候选视为未覆盖，装订被拒绝
+
+### Requirement: 检出基线为本轮 phase 自身的 commit 区间，不跨轮累计，且拒绝装订后的重入不得覆盖基线
+
+检出的 commit 区间基线 MUST 限定在本轮 phase 自身范围内：`implement` 使用该 phase 进入时捕获的基线 HEAD 到本轮 commit；`fix-rN` 使用上一 phase（`implement` 或 `fix-r(N-1)`）已落盘的 commit 到本轮 commit。检出 MUST NOT 使用整个 change 从创建以来的原始 HEAD 作为基线做跨轮累计比较。
+
+`implement` phase 的基线 HEAD（`phase_enter_head`）MUST 只在该 phase 第一次进入时捕获一次。同一 phase 内因任何原因重入（含超时重派、含因本硬门拒绝装订后 coder 被要求重交的场景）MUST NOT 用重入时刻的新 HEAD 覆盖已存在的 `phase_enter_head` 值；唯一允许覆盖的情形是该字段当前为空（此前捕获失败降级为不可验证）。`fix-rN` 的区间起点取自上一 phase **成功**装订时落盘的 commit 字段，该字段不会因本轮被拒而更新，天然满足同一约束。
+
+#### Scenario: 已申报并放行的删测不在后续轮次重复触发
+
+- **WHEN** 某测试函数删除已在某一轮被检出、申报、并装订通过
+- **THEN** 该函数的删除 MUST NOT 在后续轮次的候选集合中因基线未变化而重复出现
+
+#### Scenario: 装订被拒绝后 phase 重入不得覆盖基线、不得绕过已检出候选
+
+- **WHEN** `implement` phase 首次进入时捕获了 `phase_enter_head`；本轮 coder 产生了一个使某测试标识消失的 commit；`record_implement` 检出候选非空但申报缺失，装订被拒绝；随后该 phase 因重派或重交而重新进入
+- **THEN** 重入 MUST NOT 用重入时刻的新 HEAD 覆盖已存在的 `phase_enter_head`；后续 `record_implement` 的检出区间仍以最初捕获的 `phase_enter_head` 为起点，此前检出的候选 MUST 继续出现在候选集合中，直至被正确申报或对应测试标识在后续提交中真正恢复
+
+### Requirement: commit 区间不可读取时的门禁行为
+
+检出所依赖的 commit 区间存在两种性质不同的"读不到"，行为 MUST 相反，不得合并为同一条判定路径：
+
+1. **基线从未建立**：`implement` phase 的 `phase_enter_head` 字段因捕获失败（如非 git 环境下 `git rev-parse HEAD` 执行失败）而为空/不存在——此时没有可用的区间起点，检出 MUST 整体降级为不可验证，不产生候选、不视为违规，装订 MUST 正常放行。这是本能力唯一允许"降级后放行"的失败路径。
+2. **基线已建立但读取失败**：区间起点（`phase_enter_head` 或 `fix-rN` 复用的上一 phase 已落盘的 commit）持有具体的非空 commit 引用，但出现以下任一情形：该 commit 对象在当前仓库中不可达（已被删除/gc）；用于取变更文件名单的 git 命令（如 `git diff --name-only <base>..<commit>`）执行非零退出；某文件依变更名单本应能在 `<base>` 或 `<commit>` 端读取到快照（不含"新增文件在旧端合法缺失"这种正常情形），但对应快照读取（`git show <ref>:<path>`）执行失败（对象缺失、权限错误等）。出现上述任一情形时，`record_implement` / `record_fix` MUST fail-closed：拒绝装订（走结构化失败态退出，MUST NOT 进入 review/archive），MUST NOT 将其等同于候选集合为空而放行，也 MUST NOT 复用情形 1 的降级放行路径。错误载荷 MUST 标注与「候选未申报」不同的失败原因，供编排者/coder 判断这是环境/仓库异常而非需要补申报。
+
+情形 1（起点根本不存在）与情形 2（起点已确定但读取该起点本应可行的内容失败）的边界是本能力唯一的分界线，二者判据与后果均不可混用。
+
+#### Scenario: 基线从未建立时降级为不可验证并放行
+
+- **WHEN** `implement` phase 进入时 `git rev-parse HEAD` 执行失败，`phase_enter_head` 字段未写入（为空）
+- **THEN** 本轮检出整体降级为不可验证，不产生候选，装订按候选为空的路径正常放行
+
+#### Scenario: 基线 commit 对象不可达时拒绝装订
+
+- **WHEN** 区间起点字段持有一个非空 commit 引用，但该 commit 对象在当前仓库中已不可达（如被删除/gc）
+- **THEN** `record_implement` / `record_fix` MUST 拒绝装订，MUST NOT 将其当作候选集合为空处理
+
+#### Scenario: 变更文件名单获取失败时拒绝装订
+
+- **WHEN** 区间起点与终点均为具体的非空 commit 引用，但用于取变更文件名单的 git 命令执行非零退出
+- **THEN** `record_implement` / `record_fix` MUST 拒绝装订，MUST NOT 静默按空候选集放行
+
+#### Scenario: 既有文件快照读取失败时拒绝装订
+
+- **WHEN** 某文件依变更名单本应能在 `<base>` 或 `<commit>` 端读取到快照（非"新增文件在旧端合法缺失"的正常情形），但对应的快照读取执行失败（对象缺失、权限错误等）
+- **THEN** `record_implement` / `record_fix` MUST 拒绝装订，MUST NOT 把该文件当作不产生候选处理
+
+### Requirement: 与既有正向核对机制互补，不改变其语义
+
+本能力 MUST NOT 修改既有的 `regressions_added` 自报正向核对机制（核对"声称加了测试是否有对应 diff"）的既有 `ok`/`warn`/`unverifiable` 三态判定语义。二者方向相反：既有机制核对"新增测试的自报是否属实"，本能力检出"既有测试是否被删除/弱化且是否已申报"，两者互补、独立生效，不产生判定冲突。
+
+#### Scenario: 既有正向核对的 warn 语义不受影响
+
+- **WHEN** 某轮 fix 自报了 `regressions_added` 且既有正向核对逻辑判定为 `warn`
+- **THEN** 该判定结果 MUST 与本能力上线前完全一致，不因本能力的存在而改变
+
+### Requirement: 硬门检出范围的边界如实声明，不宣称全覆盖
+
+本能力的检出范围严格限定于「测试标识从基线消失」「新增 skip/xfail」「既有测试函数体内 assert 净减少」三类语法层信号。文档与产物 MUST NOT 使用暗示"覆盖全部测试篡改手法"的表述；断言语义放宽与期望值改写等无法被语法层确定性识别的篡改手法不在本能力覆盖范围内，MUST 继续依赖 review 语义评审。
+
+#### Scenario: 未覆盖的篡改手法不产生误导性通过信号
+
+- **WHEN** 某轮改动中，测试函数数量与 assert 数量均未减少、也未新增 skip/xfail，但断言语义被放宽或期望值被改写
+- **THEN** 本能力的检出候选集合为空，装订按候选为空的路径正常通过；该类改动的把关责任 MUST NOT 被视为已由本能力承担，仍需 review 语义评审识别
