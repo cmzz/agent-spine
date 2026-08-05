@@ -7,8 +7,8 @@
 ## What Changes
 
 - 新增 **测试篡改确定性检出**：在 `record_implement` / `record_fix`（`src/npc/pipeline.py`）装订前，对本轮 phase 自身的 commit 区间（`implement`：phase-enter 时捕获的 `git rev-parse HEAD` → 本轮 commit，且该基线 MUST 只在 phase 首次进入时捕获、同一 phase 内重入（含因本硬门拒绝装订后的重交）MUST NOT 覆盖已存在的基线，详见 design.md「检出基线」；`fix-rN`：上一 phase 已成功装订的 commit → 本轮 commit，复用 `spec_report.py::_verify_regressions` 已有的 `prev_commit` 链式取法）做三类语法层扫描：
-  1. 基线快照中存在、当前快照中消失的测试标识（`qualified_test_id`，格式 `ClassName::method` 或裸 `function`，用以消歧同名方法跨类重复的情形）——判据是**集合差集**，本轮新增的其它测试 MUST NOT 抵消已删除测试产生的候选（删一个、增一个，删除的那个仍是候选）；
-  2. 新增 skip / xfail 标记（作用于既有测试）；
+  1. 基线快照中存在、当前快照中消失的测试标识（`qualified_test_id`，格式 `ClassName::method` 或裸 `function`，用以消歧同名方法跨类重复的情形）——判据是**集合差集**，本轮新增的其它测试 MUST NOT 抵消已删除测试产生的候选（删一个、增一个，删除的那个仍是候选）；测试文件被整体删除或重命名（旧路径消失）时，基线中该文件全部标识按同一判据计入候选，重命名 MUST NOT 被特殊识别（按"旧路径删除 + 新路径新增"两个独立事实处理，详见 design.md「检出算法」）；
+  2. 新增 skip / xfail 标记（作用于既有测试）——精确边界为装饰器形态（含 `skipif`/`xfail`/`unittest.skip*`/`expectedFailure` 及模块/class 级 `pytestmark`），函数体内运行时调用（如 `pytest.skip(...)`）不计入范围，属已知覆盖缺口（详见 design.md「检出算法」）；
   3. 仍存在的既有测试函数体内，`assert` 语句净减少（这一项才是真正的数量判据）。
   三类信号命中项按 `(测试文件路径, qualified_test_id)` 聚合为候选，不含信号类型——同一测试同时命中多类信号仍只构成一个候选，只需一条申报覆盖。
   测试文件范围判定为**唯一口径**：路径命中 `spec_report.py::_TEST_PATH_RE`（既有启发式，只读复用）**且**扩展名为 `.py`；v1 目标语言为 Python/pytest 栈，不使用 `tests/test_*.py` 这类容易被误读为字面 glob 的表述（精确谓词见 design.md「检出算法」）。

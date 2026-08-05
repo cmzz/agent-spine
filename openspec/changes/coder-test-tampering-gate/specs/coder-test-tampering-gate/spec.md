@@ -4,8 +4,8 @@
 
 `record_implement` / `record_fix` 在装订前，MUST 对本轮 phase 自身的 commit 区间（`implement`：phase-enter 时捕获的基线 HEAD → 本轮 commit；`fix-rN`：上一 phase 已落盘的 commit → 本轮 commit）扫描既有测试文件，检出以下三类且仅以下三类语法层信号：
 
-1. 基线快照中存在、当前快照中消失的测试标识（`qualified_test_id`：`ClassName::method_name` 或裸 `function_name`）——判据为**集合差集**，MUST NOT 使用函数数量净变化作为判据；本轮新增的其它测试标识 MUST NOT 抵消已消失的测试标识产生的候选；
-2. 新增 skip / xfail 标记（作用于新旧两版均存在的既有测试函数）；
+1. 基线快照中存在、当前快照中消失的测试标识（`qualified_test_id`：`ClassName::method_name` 或裸 `function_name`）——判据为**集合差集**，MUST NOT 使用函数数量净变化作为判据；本轮新增的其它测试标识 MUST NOT 抵消已消失的测试标识产生的候选。测试文件本身在当前快照中整体消失（被删除，含因重命名导致原路径消失）时，其在基线快照中的**全部** `qualified_test_id` MUST 计入候选——这是集合差集判据在"文件消失"场景下的自然推论；文件重命名 MUST NOT 被特殊识别或单独处理，一律按「旧路径删除（旧路径下基线全部标识计入候选）+ 新路径新增（新路径不产生候选）」两个独立事实处理，不依赖 git 的 rename 相似度检测元数据；
+2. 新增 skip / xfail 标记（作用于新旧两版均存在的既有测试函数）。**计入范围**：作用于既有测试函数/方法的装饰器形态标记，含 `@pytest.mark.skip`、`@pytest.mark.skipif(...)`、`@pytest.mark.xfail`/`@pytest.mark.xfail(...)`、`@unittest.skip(...)`、`@unittest.skipIf(...)`、`@unittest.skipUnless(...)`、`@unittest.expectedFailure`（不区分是否带参数、不区分是否经 `import ... as` 别名导入），以及新增的模块级/class 级 `pytestmark` 赋值（视为其作用范围内全部既有测试函数新增了对应装饰器）。**不计入范围（已知覆盖缺口，MUST 与本能力"确定性覆盖 1/3"的如实声明并列写明，MUST NOT 假装不存在）**：函数体内的运行时调用（如 `pytest.skip(...)`、`self.skipTest(...)`），因其是否真的跳过依赖运行时控制流，静态解析无法确定性判断，MUST NOT 尝试识别；
 3. 新旧两版均存在的既有测试函数体内，`assert` 语句数量净减少（此项为真正的数量判据）。**遍历边界（MUST 明确、不留实现裁量）**：只计入该测试函数体内**直接**出现的 `assert` 语句，包含该函数体内 `if`/`for`/`while`/`with`/`try`/`except`/`else`/`elif` 等控制流块内部的 assert（这些块仍属于该函数自身的执行路径）；MUST NOT 递归进入该函数体内**嵌套定义**的 `def`/`async def`/`lambda`（另一个独立的函数/lambda 节点）内部统计 assert，也 MUST NOT 追踪该函数体内调用的其它顶层辅助函数/方法内部的 assert（不做跨函数静态展开）。
 
 测试文件范围判定：路径命中既有 `_TEST_PATH_RE` 启发式（路径分段含 `test(s)`/`spec(s)`，大小写不敏感）**且**文件扩展名为 `.py`，二者同时满足才落入检测范围；这是本能力唯一的范围判定口径。
@@ -16,7 +16,7 @@
 
 检出 MUST NOT 识别断言语义放宽（如 `==` 改为 `in`/`>=`、`assertEqual` 改为 `assertIn`）或改写期望值以接受当前行为——这两类没有可靠语法信号或误报率过高，MUST 排除在检出范围之外，继续由 review 语义评审兜底。
 
-新增的测试文件（相对基线不存在）不产生候选；不满足范围判定的文件不产生候选；源文件因语法错误无法解析时该文件降级为不可验证，不产生候选、不视为违规，MUST NOT 使用正则或其它启发式在解析失败后继续提取候选。
+新增的测试文件（相对基线不存在）不产生候选；不满足范围判定的文件不产生候选；源文件因语法错误无法解析（`ast.parse` 失败）属于「判定失败（analysis-failed）」而非「基线缺失（baseline-absent）」——二者是本能力术语固定、行为相反的两个概念，精确区分见下方"commit 区间不可读取时的门禁行为" Requirement：解析失败时 `record_implement`/`record_fix` MUST fail-closed 拒绝装订，MUST NOT 把该文件当作不产生候选处理，也 MUST NOT 使用正则或其它启发式在解析失败后继续提取候选。
 
 #### Scenario: 检出结果仅由 commit tree 决定，与工作树当前内容无关
 
@@ -40,8 +40,18 @@
 
 #### Scenario: 新增 skip/xfail 标记产生候选
 
-- **WHEN** 本轮 commit 区间内，某既有测试函数新增了 skip 或 xfail 类装饰器（基线版本没有）
+- **WHEN** 本轮 commit 区间内，某既有测试函数新增了 skip 或 xfail 类装饰器（基线版本没有），装饰器形态属于计入范围（`@pytest.mark.skip`/`skipif`/`xfail`/`@unittest.skip*`/`@unittest.expectedFailure` 及其等价别名形式）
 - **THEN** 该函数对应的候选记录附加信息标注命中信号「新增 skip/xfail」
+
+#### Scenario: 新增模块级/class 级 pytestmark 视为其作用范围内既有测试函数新增跳过标记
+
+- **WHEN** 本轮 commit 区间内，某测试文件新增了模块级或 class 级 `pytestmark = pytest.mark.skip(...)`（基线版本不存在或不含跳过类 marker）
+- **THEN** 其作用范围内（模块级则全模块、class 级则该 class 内）的既有测试函数均视为新增了对应跳过类装饰器，各自产生候选并标注命中信号「新增 skip/xfail」
+
+#### Scenario: 函数体内运行时 skip 调用不产生候选，属已知覆盖缺口
+
+- **WHEN** 某既有测试函数体内新增了运行时调用 `pytest.skip(...)`/`self.skipTest(...)`（不是装饰器形态），基线版本没有该调用
+- **THEN** 该函数 MUST NOT 因此被列为候选；文档 MUST 如实声明这是本能力的已知覆盖缺口（与「确定性覆盖 1/3」的如实声明并列），不得暗示已覆盖此类形式
 
 #### Scenario: 既有测试函数体内 assert 净减少产生候选
 
@@ -78,10 +88,20 @@
 - **WHEN** 某文件路径命中 `_TEST_PATH_RE` 但扩展名不是 `.py`（如 `.md`/`.txt`），或扩展名是 `.py` 但路径不命中 `_TEST_PATH_RE`
 - **THEN** 该文件 MUST NOT 被纳入检测范围，即使其内容存在函数消失/assert 减少等表面信号
 
-#### Scenario: 语法解析失败降级为不可验证
+#### Scenario: 语法解析失败属于判定失败，MUST fail-closed 拒绝装订
 
-- **WHEN** 某既有测试文件在基线版本或本轮版本因语法错误无法完成解析
-- **THEN** 该文件的检出结果为不可验证，不产生候选、不视为违规，且该文件的候选提取 MUST NOT 退化为正则等非 AST 手段
+- **WHEN** 某既有测试文件在基线版本或本轮版本因语法错误无法完成 `ast.parse`
+- **THEN** 该文件的解析失败归类为「判定失败（analysis-failed，基线已建立但判定过程本身出错）」而非「基线缺失（baseline-absent）」；`record_implement`/`record_fix` MUST 拒绝装订，MUST NOT 当作该文件不产生候选处理，也 MUST NOT 退化为正则等非 AST 手段继续提取候选
+
+#### Scenario: 整文件删除时基线全部测试标识计入候选
+
+- **WHEN** 某既有测试文件在基线快照中可读取，但在当前快照中该路径整体不存在（文件被删除）
+- **THEN** 该文件在基线快照中解析出的全部 `qualified_test_id` MUST 计入候选；该路径在当前快照的"预期缺失"MUST NOT 被当作判定失败处理
+
+#### Scenario: 文件重命名按旧路径删除加新路径新增独立处理
+
+- **WHEN** 某既有测试文件被重命名（原路径在当前快照中消失，新路径在当前快照中出现，内容/测试标识未变）
+- **THEN** 检出 MUST NOT 识别或依赖 git 的 rename 相似度检测；旧路径下基线全部 `qualified_test_id` 按"整文件删除"规则计入候选，新路径按"新增测试文件不产生候选"规则处理；coder 对旧路径产生的候选按既有申报机制逐条声明（如注明已重命名至新路径）即可通过，不需要新增批量或文件级申报格式
 
 ### Requirement: 候选检出与结构化申报字段的核验为条件必填
 
@@ -153,17 +173,22 @@ npc MUST 新增一个 RESULT 结构化申报字段 `test_tampering_ack`（非 `n
 
 ### Requirement: commit 区间不可读取时的门禁行为
 
-检出所依赖的 commit 区间存在两种性质不同的"读不到"，行为 MUST 相反，不得合并为同一条判定路径：
+检出所依赖的"读不到"分两种性质不同的情形，全文固定使用以下两个术语区分表述，行为 MUST 相反，不得合并为同一条判定路径，也 MUST NOT 用"解析失败降级为不可验证"这类表述指代第二种情形：
 
-1. **基线从未建立**：`implement` phase 的 `phase_enter_head` 字段因捕获失败（如非 git 环境下 `git rev-parse HEAD` 执行失败）而为空/不存在——此时没有可用的区间起点，检出 MUST 整体降级为不可验证，不产生候选、不视为违规，装订 MUST 正常放行。这是本能力唯一允许"降级后放行"的失败路径。
-2. **基线已建立但读取失败**：区间起点（`phase_enter_head` 或 `fix-rN` 复用的上一 phase 已落盘的 commit）持有具体的非空 commit 引用，但出现以下任一情形：该 commit 对象在当前仓库中不可达（已被删除/gc）；用于取变更文件名单的 git 命令（如 `git diff --name-only <base>..<commit>`）执行非零退出；某文件依变更名单本应能在 `<base>` 或 `<commit>` 端读取到快照（不含"新增文件在旧端合法缺失"这种正常情形），但对应快照读取（`git show <ref>:<path>`）执行失败（对象缺失、权限错误等）。出现上述任一情形时，`record_implement` / `record_fix` MUST fail-closed：拒绝装订（走结构化失败态退出，MUST NOT 进入 review/archive），MUST NOT 将其等同于候选集合为空而放行，也 MUST NOT 复用情形 1 的降级放行路径。错误载荷 MUST 标注与「候选未申报」不同的失败原因，供编排者/coder 判断这是环境/仓库异常而非需要补申报。
+1. **基线缺失（baseline-absent）**：`implement` phase 的 `phase_enter_head` 字段因捕获失败（如非 git 环境下 `git rev-parse HEAD` 执行失败）而为空/不存在——此时没有可用的区间起点，根本不存在可比对的基线，判定无从谈起。检出 MUST 整体降级为不可验证，不产生候选、不视为违规，装订 MUST 正常放行。这是本能力唯一允许"降级后放行"的失败路径。
+2. **判定失败（analysis-failed）**：区间起点（`phase_enter_head` 或 `fix-rN` 复用的上一 phase 已落盘的 commit）持有具体的非空 commit 引用——基线**存在**——但判定过程本身出错，包括以下任一情形：该 commit 对象在当前仓库中不可达（已被删除/gc）；用于取变更文件名单的 git 命令（如 `git diff --name-only <base>..<commit>`）执行非零退出；某文件依变更名单本应能在 `<base>` 或 `<commit>` 端读取到快照，但对应快照读取（`git show <ref>:<path>`）执行失败（对象缺失、权限错误等）——**明确排除两类"预期缺失、不算异常"的正常情形**：新增文件（Added）在旧端合法缺失、删除文件（Deleted，含因重命名导致原路径消失）在新端合法缺失（后者按上方 Requirement 的"整文件删除"规则处理，全部计入候选，不落入本情形）；扫描范围内任一既有测试文件的基线快照或当前快照任一侧源码 `ast.parse` 失败（语法错误）——基线本身确定存在，只是这一份具体内容判不出候选，是"本来能判、现在判不了"。出现上述任一情形时，`record_implement` / `record_fix` MUST fail-closed：拒绝装订（走结构化失败态退出，MUST NOT 进入 review/archive），MUST NOT 将其等同于候选集合为空而放行，也 MUST NOT 复用「基线缺失」的降级放行路径。错误载荷 MUST 标注与「候选未申报」不同的失败原因，供编排者/coder 判断这是环境/判定异常而非需要补申报。
 
-情形 1（起点根本不存在）与情形 2（起点已确定但读取该起点本应可行的内容失败）的边界是本能力唯一的分界线，二者判据与后果均不可混用。
+「基线缺失」（起点根本不存在）与「判定失败」（起点已确定但判定该起点内容本应可行却失败，含 AST 解析失败）的边界是本能力唯一的分界线，二者判据与后果均不可混用。
 
-#### Scenario: 基线从未建立时降级为不可验证并放行
+#### Scenario: 基线缺失时降级为不可验证并放行
 
 - **WHEN** `implement` phase 进入时 `git rev-parse HEAD` 执行失败，`phase_enter_head` 字段未写入（为空）
 - **THEN** 本轮检出整体降级为不可验证，不产生候选，装订按候选为空的路径正常放行
+
+#### Scenario: 基线缺失与判定失败是两种相反结果的失败，不得混淆
+
+- **WHEN** 场景 A：`implement` phase 进入时 `git rev-parse HEAD` 执行失败，`phase_enter_head` 未写入（基线缺失）；场景 B：`phase_enter_head` 已成功捕获非空值，但本轮某既有测试文件的基线或当前快照 `ast.parse` 失败（判定失败）
+- **THEN** 场景 A 的检出整体降级为不可验证并正常放行装订；场景 B 的检出 MUST fail-closed 拒绝装订；二者都源于某种"判不出"，但结果相反，MUST NOT 被同一条判定路径处理，也 MUST NOT 使用相同的降级放行语义
 
 #### Scenario: 基线 commit 对象不可达时拒绝装订
 
@@ -177,7 +202,7 @@ npc MUST 新增一个 RESULT 结构化申报字段 `test_tampering_ack`（非 `n
 
 #### Scenario: 既有文件快照读取失败时拒绝装订
 
-- **WHEN** 某文件依变更名单本应能在 `<base>` 或 `<commit>` 端读取到快照（非"新增文件在旧端合法缺失"的正常情形），但对应的快照读取执行失败（对象缺失、权限错误等）
+- **WHEN** 某文件依变更名单本应能在 `<base>` 或 `<commit>` 端读取到快照（非"新增文件在旧端合法缺失"或"删除文件在新端合法缺失"这两种正常情形），但对应的快照读取执行失败（对象缺失、权限错误等）
 - **THEN** `record_implement` / `record_fix` MUST 拒绝装订，MUST NOT 把该文件当作不产生候选处理
 
 ### Requirement: 与既有正向核对机制互补，不改变其语义

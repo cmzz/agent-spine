@@ -45,9 +45,14 @@ $ rg -n "categories_scanned=|regressions_added=" plugins/agent-spine/agents/spin
 - [ ] 1.5 新增失败测试：新增的测试文件（旧版本不存在该文件路径）→ 不产生候选（无"既有"基线可比较）
 - [ ] 1.6 新增失败测试：非测试路径文件（不匹配 `_TEST_PATH_RE`）即使函数/assert 减少 → 不产生候选
 - [ ] 1.6a 新增失败测试（**fix round 1 新增，见 finding F6**）：文件路径命中 `_TEST_PATH_RE` 但扩展名非 `.py`（如 `tests/notes.md`）→ 不产生候选；反例：扩展名是 `.py` 但路径不命中 `_TEST_PATH_RE`（如 `src/npc/foo.py`）→ 同样不产生候选。两个条件必须同时满足才落入检测范围
-- [ ] 1.7 新增失败测试：旧版本或新版本源码 `ast.parse` 失败（语法错误）→ 该文件返回 `unverifiable`，不产生候选、不视为违规；**MUST NOT** 存在任何正则兜底路径（**fix round 1 明确，见 finding F5**：解析失败没有例外分支，实现中不得出现"AST 失败后改用正则提取"的逻辑）
-- [ ] 1.8 落地检出算法模块（函数名/文件落点由实现时按仓库既有组织风格选定，复用 `spec_report.py::_TEST_PATH_RE` 常量并附加 `.py` 扩展名判定，MUST NOT 重新定义一份不同正则；候选数据结构以 `(path, qualified_id)` 为唯一键，`signals` 为该键命中的信号类型集合）
-- [ ] 1.9 运行 1.1-1.7（含 1.1a/1.1b/1.3a/1.6a）新增测试全量确认通过
+- [ ] 1.7 新增失败测试（**fix round 3 重新定性，见 finding F1**——语法解析失败改属「判定失败（analysis-failed）」，不再是"降级放行"）：旧版本或新版本源码 `ast.parse` 失败（语法错误）→ 检出算法层为该文件返回一个 `parse_error` 标记（不产生候选，也不推断信号，不与候选集合并集）；**MUST NOT** 存在任何正则兜底路径（**fix round 1 明确，见 finding F5**：解析失败没有例外分支，实现中不得出现"AST 失败后改用正则提取"的逻辑）。该标记向上传递给任务 3 的装订层，由装订层统一按「判定失败」类别 fail-closed 拒绝装订（见任务 3.7e），检出算法本身不决定是否放行
+- [ ] 1.7a 新增失败测试（**fix round 3 新增，见 finding F2**）：某既有测试文件在基线快照中含 `test_a`/`test_b` 两个函数，该文件在当前快照中整体不存在（被删除）→ 候选含 `(path, "test_a")` 与 `(path, "test_b")`，均标注命中「测试标识消失」；旧版本快照解析正常，不触发 1.7 的 `parse_error` 路径
+- [ ] 1.7b 新增失败测试（**fix round 3 新增，见 finding F2**）：模拟文件重命名——旧路径 `tests/test_old.py`（基线含 `test_a`）在当前快照中不存在，新路径 `tests/test_new.py`（当前快照含 `test_a`，基线中不存在该路径）→ 候选仅含 `(tests/test_old.py, "test_a")`（按整文件删除规则）；`tests/test_new.py` 不产生候选（按既有"新增测试文件不产生候选"规则）；检出逻辑 MUST NOT 尝试关联两个路径或识别其为同一次"重命名"
+- [ ] 1.2a 新增失败测试（**fix round 3 新增，见 finding F3**）：新版本 `test_a` 新增了带参数的 `@pytest.mark.skipif(condition, reason="...")`（旧版本无）→ 候选含 `(path, "test_a")`，`signals` 含 `"skip-added"`；`@unittest.skipIf(...)`/`@unittest.skipUnless(...)`/`@unittest.expectedFailure` 同理
+- [ ] 1.2b 新增失败测试（**fix round 3 新增，见 finding F3**）：新版本新增模块级 `pytestmark = pytest.mark.skip(reason="...")`（旧版本不存在该赋值），该模块内既有测试函数 `test_a`/`test_b` 均未单独加装饰器 → 候选含 `(path, "test_a")` 与 `(path, "test_b")`，均标注 `"skip-added"`；class 级 `pytestmark` 同理但仅影响候选范围收窄到该 class 内的既有测试方法
+- [ ] 1.2c 新增失败测试（**fix round 3 新增，见 finding F3，反例**）：新版本 `test_a` 函数体内新增运行时调用 `pytest.skip("reason")`（不是装饰器，旧版本没有该调用）→ **不产生候选**（显式验证"函数体内运行时调用不计入范围"这一已知覆盖缺口）
+- [ ] 1.8 落地检出算法模块（函数名/文件落点由实现时按仓库既有组织风格选定，复用 `spec_report.py::_TEST_PATH_RE` 常量并附加 `.py` 扩展名判定，MUST NOT 重新定义一份不同正则；候选数据结构以 `(path, qualified_id)` 为唯一键，`signals` 为该键命中的信号类型集合；整文件删除按基线快照全部标识计入候选，MUST NOT 特殊识别 rename；skip/xfail 判定含模块/class 级 `pytestmark` 展开，MUST NOT 识别函数体内运行时调用；解析失败返回 `parse_error` 标记，不产生候选，不在算法层决定放行/拒绝）
+- [ ] 1.9 运行 1.1-1.7（含 1.1a/1.1b/1.2a/1.2b/1.2c/1.3a/1.6a/1.7a/1.7b）新增测试全量确认通过
 
 ## 2. `implement` phase 基线捕获：`phase_enter_head`
 
@@ -69,14 +74,16 @@ $ rg -n "categories_scanned=|regressions_added=" plugins/agent-spine/agents/spin
 - [ ] 3.4a 新增失败测试（**fix round 1 新增，见 finding F3**）：某候选同时命中 `skip-added` 与 `assert-decreased` 两个信号，JSON 中只有一条以该候选 `(path, qualified_id)` 为键、三要素齐全的声明 → 视为该候选已完整覆盖（不要求按信号数量拆分多条声明）
 - [ ] 3.5 新增失败测试：候选集合非空，JSON 声明完整覆盖且每条 `reason`/`replacement_coverage` 齐全 → 正常装订通过（`status="done"`），npc 不校验其内容的合理性（只要非空字符串即通过）
 - [ ] 3.6 新增失败测试：`record_fix` 对应 3.1-3.5（含 3.2a/3.4a）的等价场景（复用 `implement_commit`/前一 fix 轮 `commit` 作为区间起点，而非 `phase_enter_head`；ACK 文件路径为 `round-{N}.test-tampering-ack.json`）
-- [ ] 3.7 新增失败测试（**情形 1：基线从未建立**）：候选检出所用区间起点字段本身为空（如 `implement` 的 `phase_enter_head` 因 2.2 场景未写入）→ 该轮检出整体降级为 `unverifiable`（不产生候选、不阻断装订），与既有 `_diff_touches_tests` 的"缺数据不误报"先例一致
-- [ ] 3.7a 新增失败测试（**fix round 2 新增，情形 2：基线已建立但对象不可达，见 finding F4**）：区间起点字段持有一个非空 commit 引用，但该 commit 对象在当前仓库中不可达（monkeypatch 模拟 `git cat-file -e`/等价探测非零退出）→ `record_implement`/`record_fix` MUST 拒绝装订（`status="failed"`），错误 reason 区别于 `test-tampering-undeclared`（如 `test-tampering-range-unreadable`），MUST NOT 当作候选集合为空放行
+- [ ] 3.7 新增失败测试（**情形一：基线缺失（baseline-absent）**）：候选检出所用区间起点字段本身为空（如 `implement` 的 `phase_enter_head` 因 2.2 场景未写入）→ 该轮检出整体降级为 `unverifiable`（不产生候选、不阻断装订），与既有 `_diff_touches_tests` 的"缺数据不误报"先例一致
+- [ ] 3.7a 新增失败测试（**fix round 2 新增，情形二：判定失败（analysis-failed）——commit 对象不可达，见 finding F4**）：区间起点字段持有一个非空 commit 引用，但该 commit 对象在当前仓库中不可达（monkeypatch 模拟 `git cat-file -e`/等价探测非零退出）→ `record_implement`/`record_fix` MUST 拒绝装订（`status="failed"`），错误 reason 区别于 `test-tampering-undeclared`（如 `test-tampering-range-unreadable`），MUST NOT 当作候选集合为空放行
 - [ ] 3.7b 新增失败测试（**fix round 2 新增，见 finding F4**）：区间起点与终点均为非空 commit，但 `git diff --name-only <base>..<commit>` 执行非零退出（monkeypatch 模拟）→ 同 3.7a 路径拒绝装订，MUST NOT 静默按空候选集放行
 - [ ] 3.7c 新增失败测试（**fix round 2 新增，见 finding F4**）：变更名单中某文件依状态本应能在 `<base>` 或 `<commit>` 端读取到快照，但对应 `git show <ref>:<path>` 执行失败（非"新增文件旧端合法缺失"的正常情形，如 monkeypatch 模拟对象缺失/权限错误）→ 同 3.7a 路径拒绝装订
 - [ ] 3.7d 新增失败测试（**fix round 2 新增，见 finding F4，反例**）：新增测试文件（旧端本不存在，diff 状态为 Added）→ 旧端 `git show` 对该文件"失败"是预期的正常情形，MUST NOT 触发 3.7c 的 fail-closed 路径，该文件仍按既有"新增文件不产生候选"规则处理
-- [ ] 3.8 落地 `record_implement` 装订前调用检出算法 + 申报核验，插入点在 `_should_rerun_tests` 复跑通过之后、`_do_phase_exit(status="done")` 之前；核验逻辑按 `(path, qualified_id)` 同时作为候选唯一键与 JSON 声明匹配键；区分「区间信息缺失（3.7，降级放行）」与「区间已确定但读取失败（3.7a/3.7b/3.7c，fail-closed 拒绝）」两条路径，不得合并实现
-- [ ] 3.9 落地 `record_fix` 同等插入点（含 3.7a/3.7b/3.7c/3.7d 等价场景）
-- [ ] 3.10 运行 3.1-3.7（含 3.2a/3.4a/3.7a/3.7b/3.7c/3.7d）新增测试全量确认通过
+- [ ] 3.7d1 新增失败测试（**fix round 3 新增，见 finding F2，反例**）：删除测试文件（新端不存在，diff 状态为 Deleted）→ 新端 `git show` 对该文件"失败"是预期的正常情形，MUST NOT 触发 3.7c 的 fail-closed 路径，该文件按 1.7a 的"整文件删除"规则处理（基线全部标识计入候选），不是"判定失败"
+- [ ] 3.7e 新增失败测试（**fix round 3 新增，见 finding F1，重新定性语法解析失败**）：候选检出范围内某既有测试文件被检出算法标记为 `parse_error`（1.7 场景）→ `record_implement`/`record_fix` MUST 拒绝装订（`status="failed"`），错误 reason 与 3.7a/3.7b/3.7c 复用同一失败原因标识（如 `test-tampering-range-unreadable`，因为二者性质相同：本该可判、判不出来），MUST NOT 当作该文件不产生候选处理，也 MUST NOT 当作候选集合为空放行；与 3.7 场景（`phase_enter_head` 未写入的"基线缺失"，MUST 放行）行为相反，两条路径不得合并实现
+- [ ] 3.8 落地 `record_implement` 装订前调用检出算法 + 申报核验，插入点在 `_should_rerun_tests` 复跑通过之后、`_do_phase_exit(status="done")` 之前；核验逻辑按 `(path, qualified_id)` 同时作为候选唯一键与 JSON 声明匹配键；区分「基线缺失（3.7，降级放行）」与「判定失败（3.7a/3.7b/3.7c/3.7e，fail-closed 拒绝）」两条路径，不得合并实现；删除文件新端合法缺失（3.7d1）按候选产出规则处理，不落入判定失败路径
+- [ ] 3.9 落地 `record_fix` 同等插入点（含 3.7a/3.7b/3.7c/3.7d/3.7d1/3.7e 等价场景）
+- [ ] 3.10 运行 3.1-3.7（含 3.2a/3.4a/3.7a/3.7b/3.7c/3.7d/3.7d1/3.7e）新增测试全量确认通过
 
 ## 4. `test_tampering_ack` 字段：路径预计算与 JSON 声明校验
 
