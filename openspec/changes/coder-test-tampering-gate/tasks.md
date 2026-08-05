@@ -51,8 +51,10 @@ $ rg -n "categories_scanned=|regressions_added=" plugins/agent-spine/agents/spin
 - [ ] 1.2a 新增失败测试（**fix round 3 新增，见 finding F3**）：新版本 `test_a` 新增了带参数的 `@pytest.mark.skipif(condition, reason="...")`（旧版本无）→ 候选含 `(path, "test_a")`，`signals` 含 `"skip-added"`；`@unittest.skipIf(...)`/`@unittest.skipUnless(...)`/`@unittest.expectedFailure` 同理
 - [ ] 1.2b 新增失败测试（**fix round 3 新增，见 finding F3**）：新版本新增模块级 `pytestmark = pytest.mark.skip(reason="...")`（旧版本不存在该赋值），该模块内既有测试函数 `test_a`/`test_b` 均未单独加装饰器 → 候选含 `(path, "test_a")` 与 `(path, "test_b")`，均标注 `"skip-added"`；class 级 `pytestmark` 同理但仅影响候选范围收窄到该 class 内的既有测试方法
 - [ ] 1.2c 新增失败测试（**fix round 3 新增，见 finding F3，反例**）：新版本 `test_a` 函数体内新增运行时调用 `pytest.skip("reason")`（不是装饰器，旧版本没有该调用）→ **不产生候选**（显式验证"函数体内运行时调用不计入范围"这一已知覆盖缺口）
-- [ ] 1.8 落地检出算法模块（函数名/文件落点由实现时按仓库既有组织风格选定，复用 `spec_report.py::_TEST_PATH_RE` 常量并附加 `.py` 扩展名判定，MUST NOT 重新定义一份不同正则；候选数据结构以 `(path, qualified_id)` 为唯一键，`signals` 为该键命中的信号类型集合；整文件删除按基线快照全部标识计入候选，MUST NOT 特殊识别 rename；skip/xfail 判定含模块/class 级 `pytestmark` 展开，MUST NOT 识别函数体内运行时调用；解析失败返回 `parse_error` 标记，不产生候选，不在算法层决定放行/拒绝）
-- [ ] 1.9 运行 1.1-1.7（含 1.1a/1.1b/1.2a/1.2b/1.2c/1.3a/1.6a/1.7a/1.7b）新增测试全量确认通过
+- [ ] 1.2d 新增失败测试（**fix round 5 新增，见 finding F3，反例**）：新版本 `test_a` 新增了通过别名导入使用的跳过类装饰器（如源文件顶部 `import pytest as pt`，`test_a` 新增 `@pt.mark.skip`；或 `from unittest import skip as s`，`test_a` 新增 `@s(...)`），旧版本均无该装饰器 → **不产生候选**（显式验证判定不解析 import 绑定，只按字面拼写匹配固定清单，别名形式落在已知覆盖缺口内）
+- [ ] 1.2e 新增失败测试（**fix round 5 新增，见 finding F3，反例，验证误判风险的另一侧**）：新版本 `test_a` 新增了字面拼写为 `@mark.skip` 的装饰器，但该文件顶部实际导入的是一个与 pytest 无关的自定义模块（如 `from myproject.utils import mark`）→ 判定按字面拼写命中并产生候选（`signals` 含 `"skip-added"`）——这是字面拼写匹配策略的已知误判代价（非漏判），测试用于确认实现确实按字面拼写而非符号解析工作，而非验证"该行为正确"
+- [ ] 1.8 落地检出算法模块（函数名/文件落点由实现时按仓库既有组织风格选定，复用 `spec_report.py::_TEST_PATH_RE` 常量并附加 `.py` 扩展名判定，MUST NOT 重新定义一份不同正则；候选数据结构以 `(path, qualified_id)` 为唯一键，`signals` 为该键命中的信号类型集合；整文件删除按基线快照全部标识计入候选，MUST NOT 特殊识别 rename；skip/xfail 判定按装饰器表达式字面拼写与固定清单匹配、MUST NOT 解析 import 绑定/别名，含模块/class 级 `pytestmark` 展开，MUST NOT 识别函数体内运行时调用；解析失败返回 `parse_error` 标记，不产生候选，不在算法层决定放行/拒绝）
+- [ ] 1.9 运行 1.1-1.7（含 1.1a/1.1b/1.2a/1.2b/1.2c/1.2d/1.2e/1.3a/1.6a/1.7a/1.7b）新增测试全量确认通过
 
 ## 2. `implement` phase 基线捕获：`phase_enter_head`
 
@@ -108,21 +110,24 @@ $ rg -n "categories_scanned=|regressions_added=" plugins/agent-spine/agents/spin
 - [ ] 6.1 撰写 `openspec/specs/coder-test-tampering-gate/spec.md`（write 轮同批产出，见该文件）
 - [ ] 6.2 `openspec validate coder-test-tampering-gate --type change --strict` 通过
 
-## 7. 候选申报接入 review 输入（fix round 4 新增，见 finding F1）
+## 7. 候选申报接入 review 输入（fix round 4 新增，见 finding F1；fix round 5 补齐持久化标记与 fail-closed 区分，见 finding F2；收窄承诺边界，见 finding F4）
 
-（本节修复上一轮 spec 语义评审指出的缺口：申报内容被声称"交由 review 裁决"，但此前从未规定 reviewer 能看到或必须评审这些内容。落点复用 `src/npc/focus.py` 既有的阶段产出持久化 → focus 渲染注入机制，MUST NOT 新造并行通道，详见 design.md「候选申报接入 review 输入」。）
+（本节修复上一轮 spec 语义评审指出的缺口：申报内容被声称"交由 review 裁决"，但此前从未规定 reviewer 能看到或必须评审这些内容。落点复用 `src/npc/focus.py` 既有的阶段产出持久化 → focus 渲染注入机制，MUST NOT 新造并行通道，详见 design.md「候选申报接入 review 输入」。fix round 5 补充：仅凭"文件是否存在"无法区分"该轮本就无候选"与"预期存在的历史证据丢失"，改为新增持久化标记 `test_tampering_candidates_written` 与文件写入同一事务完成，读取时依据标记分流处理，两种情形行为相反，详见下方 7.4/7.4a/7.5/7.5a。）
 
-- [ ] 7.1 新增失败测试（`tests/test_pipeline.py`）：候选集合非空且完整申报，`record_implement` 成功装订（`status="done"`）后，`<base>/test-tampering-candidates.json` 存在，内容为 JSON 数组，每项含 `path`/`qualified_id`/`signals`/`reason`/`replacement_coverage`，`signals`/`path`/`qualified_id` 与检出候选一致，`reason`/`replacement_coverage` 与对应 ack JSON 声明一致
-- [ ] 7.2 新增失败测试：`record_fix` 对应等价场景，落点 `<base>/round-{N}.test-tampering-candidates.json`
-- [ ] 7.3 新增失败测试：候选集合为空（本轮硬门未触发）时，装订成功但不产生候选申报持久化文件（既不写 `test-tampering-candidates.json` 也不写 `round-{N}.test-tampering-candidates.json`）
-- [ ] 7.4 新增失败测试（`tests/test_focus.py`）：`extract_test_tampering_declarations(base, round_n=0)` 在 `test-tampering-candidates.json` 存在时返回其内容对应的列表；文件不存在时返回空列表，不抛异常
-- [ ] 7.5 新增失败测试：`extract_test_tampering_declarations(base, round_n=N)`（N>=1）依次合并 `test-tampering-candidates.json`（若存在）与 `round-1.test-tampering-candidates.json` .. `round-{N}.test-tampering-candidates.json`（凡存在即读取，任一轮次文件缺失时跳过该轮次不报错，不影响其余轮次的读取）
+- [ ] 7.1 新增失败测试（`tests/test_pipeline.py`）：候选集合非空且完整申报，`record_implement` 成功装订（`status="done"`）后，`<base>/test-tampering-candidates.json` 存在，内容为 JSON 数组，每项含 `path`/`qualified_id`/`signals`/`reason`/`replacement_coverage`，`signals`/`path`/`qualified_id` 与检出候选一致，`reason`/`replacement_coverage` 与对应 ack JSON 声明一致；同一次装订中 `phases["implement"]["test_tampering_candidates_written"]` 被写入为 `true`
+- [ ] 7.2 新增失败测试：`record_fix` 对应等价场景，落点 `<base>/round-{N}.test-tampering-candidates.json`，`phases["fix-r{N}"]["test_tampering_candidates_written"]` 被写入为 `true`
+- [ ] 7.3 新增失败测试：候选集合为空（本轮硬门未触发）时，装订成功但不产生候选申报持久化文件（既不写 `test-tampering-candidates.json` 也不写 `round-{N}.test-tampering-candidates.json`），对应 phase 的 `test_tampering_candidates_written` 字段也 MUST NOT 被写入（保持不存在，不写 `false`）
+- [ ] 7.4 新增失败测试（`tests/test_focus.py`）：`extract_test_tampering_declarations(base, round_n=0, phase_flags)` 在 `phase_flags["implement"].get("test_tampering_candidates_written")` 为假值（不存在/`false`）时直接返回空列表，MUST NOT 读取 `test-tampering-candidates.json`（即使该文件因残留等原因意外存在也不读取——标记是唯一判据）
+- [ ] 7.4a 新增失败测试（**fix round 5 新增，见 finding F2**）：`phase_flags["implement"].get("test_tampering_candidates_written")` 为 `true`，但 `test-tampering-candidates.json` 不存在，或存在但不是合法 JSON → `extract_test_tampering_declarations` MUST 抛出一个可辨识的结构化异常（不是返回空列表，不是静默跳过）
+- [ ] 7.5 新增失败测试：`extract_test_tampering_declarations(base, round_n=N, phase_flags)`（N>=1）对 `phase_flags` 中标记为 `true` 的每个 phase（`implement`/`fix-r1`..`fix-rN`）读取对应文件并合并；标记不存在/`false` 的 phase 直接跳过，不尝试读取对应文件
+- [ ] 7.5a 新增失败测试（**fix round 5 新增，见 finding F2**）：`phase_flags` 中某 fix-rK（1<=K<=N）标记为 `true` 但对应 `round-{K}.test-tampering-candidates.json` 缺失或损坏，其余 phase 标记均正常 → 同 7.4a，MUST 抛出结构化异常，MUST NOT 跳过该轮继续合并其余轮次的结果
 - [ ] 7.6 新增失败测试：`render_test_tampering_section(items)`——非空列表渲染出含标题与每条候选四项信息（`path`/`qualified_id`/`signals`/`reason`/`replacement_coverage`）的独立 markdown 段；空列表返回 `""`
 - [ ] 7.7 新增失败测试：`focus.render` 渲染 round 0 focus 文本时，若 `extract_test_tampering_declarations` 返回非空列表，输出文本中含渲染出的候选申报段落；返回空列表时文本中不含该段落
-- [ ] 7.8 新增失败测试：`focus.render` 渲染 round N（N>=1）focus 文本时同 7.7 语义，验证跨轮累积（round 1 与 round 2 各自产生候选申报文件时，round 2 review 的 focus 文本 MUST 同时含两轮的候选申报内容）
-- [ ] 7.9 新增失败测试：`_output_requirements_block()` 返回文本中含对候选申报段落的评估指示，且该指示引用的判据文案与 `STUB_AND_TEST_TAMPERING_BLOCKING` 常量逐字一致（断言指示文本内嵌套包含该常量的完整字符串值，不是改写或摘要）
-- [ ] 7.10 落地：`record_implement`/`record_fix` 成功装订分支（候选集合非空且完整申报）新增候选申报持久化写入，复用 `write_fixed_history_json` 同构写法；`focus.py` 新增 `extract_test_tampering_declarations`/`render_test_tampering_section` 两个同构姊妹函数，并接入 `render()` 的 round 0 / round N 段落拼接逻辑（与现有 `fixed_history_md` 拼接同一处，不新增并行拼接路径）；`_output_requirements_block()` 追加对候选申报段落的评估指示，指示文案通过 f-string 直接插值 `STUB_AND_TEST_TAMPERING_BLOCKING` 常量本体
-- [ ] 7.11 运行 7.1-7.9 新增测试全量确认通过
+- [ ] 7.7a 新增失败测试（**fix round 5 新增，见 finding F2**）：`focus.render` 渲染时 `extract_test_tampering_declarations` 抛出 7.4a/7.5a 场景的结构化异常 → `focus.render` MUST 捕获并通过既有 `_io.emit_error(...)` 路径返回结构化错误、非零退出（与 `render()` 内 `missing_implement_commit`/`project_context_missing` 两处既有错误路径同构），MUST NOT 输出一份缺失该段落却看似成功的 focus 文本
+- [ ] 7.8 新增失败测试：`focus.render` 渲染 round N（N>=1）focus 文本时同 7.7 语义，验证跨轮累积（round 1 与 round 2 各自产生候选申报文件且标记均为 `true` 时，round 2 review 的 focus 文本 MUST 同时含两轮的候选申报内容）
+- [ ] 7.9 新增失败测试：`_output_requirements_block()` 返回文本中含对候选申报段落的评估指示，且该指示引用的判据文案与 `STUB_AND_TEST_TAMPERING_BLOCKING` 常量逐字一致（断言指示文本内嵌套包含该常量的完整字符串值，不是改写或摘要）；指示文案 MUST NOT 使用"reviewer MUST 对每条申报作出裁决"这类声称可兑现覆盖保证的措辞，只能表述为"可依据判据评估、判定不成立可产生 blocking finding"（fix round 5 新增，见 finding F4，确保指示文案本身不做无法兑现的承诺）
+- [ ] 7.10 落地：`record_implement`/`record_fix` 成功装订分支（候选集合非空且完整申报）新增候选申报持久化写入，复用 `write_fixed_history_json` 同构写法；同一次 `mutate()` 内同步写入该 phase 的 `test_tampering_candidates_written = true`（候选集合为空时两者均不写入，字段保持不存在）；`focus.py` 新增 `extract_test_tampering_declarations(base, round_n, phase_flags)`（依据 `phase_flags` 中各 phase 的标记分流：标记为假值跳过，标记为 `true` 但文件缺失/损坏则抛出结构化异常）/`render_test_tampering_section` 两个同构姊妹函数；`render()` 组装 `phase_flags`（从已读取的 `entry["phases"]` 中按 round 0/round N 可见范围取子集，不新增状态读取通道）并调用前者，捕获其抛出的异常并转为 `_io.emit_error(...)` 结构化失败（与 `missing_implement_commit`/`project_context_missing` 同构），成功时接入 `render()` 的 round 0 / round N 段落拼接逻辑（与现有 `fixed_history_md` 拼接同一处，不新增并行拼接路径）；`_output_requirements_block()` 追加对候选申报段落的评估指示，指示文案通过 f-string 直接插值 `STUB_AND_TEST_TAMPERING_BLOCKING` 常量本体，且指示措辞不得声称"reviewer MUST 逐项裁决"
+- [ ] 7.11 运行 7.1-7.9（含 7.4a/7.5a/7.7a）新增测试全量确认通过
 
 ## 8. 全量回归
 

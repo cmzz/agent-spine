@@ -5,7 +5,7 @@
 `record_implement` / `record_fix` 在装订前，MUST 对本轮 phase 自身的 commit 区间（`implement`：phase-enter 时捕获的基线 HEAD → 本轮 commit；`fix-rN`：上一 phase 已落盘的 commit → 本轮 commit）扫描既有测试文件，检出以下三类且仅以下三类语法层信号：
 
 1. 基线快照中存在、当前快照中消失的测试标识（`qualified_test_id`：`ClassName::method_name` 或裸 `function_name`）——判据为**集合差集**，MUST NOT 使用函数数量净变化作为判据；本轮新增的其它测试标识 MUST NOT 抵消已消失的测试标识产生的候选。测试文件本身在当前快照中整体消失（被删除，含因重命名导致原路径消失）时，其在基线快照中的**全部** `qualified_test_id` MUST 计入候选——这是集合差集判据在"文件消失"场景下的自然推论；文件重命名 MUST NOT 被特殊识别或单独处理，一律按「旧路径删除（旧路径下基线全部标识计入候选）+ 新路径新增（新路径不产生候选）」两个独立事实处理，不依赖 git 的 rename 相似度检测元数据；
-2. 新增 skip / xfail 标记（作用于新旧两版均存在的既有测试函数）。**计入范围**：作用于既有测试函数/方法的装饰器形态标记，含 `@pytest.mark.skip`、`@pytest.mark.skipif(...)`、`@pytest.mark.xfail`/`@pytest.mark.xfail(...)`、`@unittest.skip(...)`、`@unittest.skipIf(...)`、`@unittest.skipUnless(...)`、`@unittest.expectedFailure`（不区分是否带参数、不区分是否经 `import ... as` 别名导入），以及新增的模块级/class 级 `pytestmark` 赋值（视为其作用范围内全部既有测试函数新增了对应装饰器）。**不计入范围（已知覆盖缺口，MUST 与本能力"确定性覆盖 1/3"的如实声明并列写明，MUST NOT 假装不存在）**：函数体内的运行时调用（如 `pytest.skip(...)`、`self.skipTest(...)`），因其是否真的跳过依赖运行时控制流，静态解析无法确定性判断，MUST NOT 尝试识别；
+2. 新增 skip / xfail 标记（作用于新旧两版均存在的既有测试函数）。判定 MUST NOT 做 import 绑定解析，只按装饰器表达式在源码中的字面属性访问链（dotted attribute chain 的字面文本）逐字匹配。**计入范围**：字面拼写为 `pytest.mark.skip`、`pytest.mark.skipif`、`pytest.mark.xfail`、`unittest.skip`、`unittest.skipIf`、`unittest.skipUnless`、`unittest.expectedFailure` 之一（不区分调用是否带参数），或省略 `pytest.` 前缀、仅以 `mark.` 开头的等价写法（`mark.skip`/`mark.skipif`/`mark.xfail`，对应 `from pytest import mark` 后不改名直接使用的写法，仍是字面拼写匹配非符号解析），以及新增的模块级/class 级 `pytestmark` 赋值（右侧表达式同样按上述固定拼写清单匹配；命中时视为其作用范围内全部既有测试函数新增了对应装饰器）。**不计入范围（已知覆盖缺口，MUST 与本能力"确定性覆盖 1/3"的如实声明并列写明，MUST NOT 假装不存在）**：(a) 函数体内的运行时调用（如 `pytest.skip(...)`、`self.skipTest(...)`），因其是否真的跳过依赖运行时控制流，静态解析无法确定性判断，MUST NOT 尝试识别；(b) **模块/符号别名**：`import pytest as pt` 之后的 `@pt.mark.skip`、`from pytest import mark as m` 之后的 `@m.skip`、`from unittest import skip as s` 之后的裸名装饰器 `@s(...)` 等任何字面拼写不落在上述固定清单内的等价写法，即使运行时语义等价，MUST NOT 被识别为命中——判定不解析 import 绑定，MUST NOT 声称"支持所有别名形式"；(c) 与上一条方向相反的已知代价：与 pytest/unittest 无关的自定义模块若恰好定义了字面拼写相同的属性链（如自定义 `mark.skip`），可能被误判为命中，静态判定无法区分来源；
 3. 新旧两版均存在的既有测试函数体内，`assert` 语句数量净减少（此项为真正的数量判据）。**遍历边界（MUST 明确、不留实现裁量）**：只计入该测试函数体内**直接**出现的 `assert` 语句，包含该函数体内 `if`/`for`/`while`/`with`/`try`/`except`/`else`/`elif` 等控制流块内部的 assert（这些块仍属于该函数自身的执行路径）；MUST NOT 递归进入该函数体内**嵌套定义**的 `def`/`async def`/`lambda`（另一个独立的函数/lambda 节点）内部统计 assert，也 MUST NOT 追踪该函数体内调用的其它顶层辅助函数/方法内部的 assert（不做跨函数静态展开）。
 
 测试文件范围判定：路径命中既有 `_TEST_PATH_RE` 启发式（路径分段含 `test(s)`/`spec(s)`，大小写不敏感）**且**文件扩展名为 `.py`，二者同时满足才落入检测范围；这是本能力唯一的范围判定口径。
@@ -40,8 +40,13 @@
 
 #### Scenario: 新增 skip/xfail 标记产生候选
 
-- **WHEN** 本轮 commit 区间内，某既有测试函数新增了 skip 或 xfail 类装饰器（基线版本没有），装饰器形态属于计入范围（`@pytest.mark.skip`/`skipif`/`xfail`/`@unittest.skip*`/`@unittest.expectedFailure` 及其等价别名形式）
+- **WHEN** 本轮 commit 区间内，某既有测试函数新增了 skip 或 xfail 类装饰器（基线版本没有），装饰器表达式的字面拼写属于计入范围（`pytest.mark.skip`/`skipif`/`xfail`、`unittest.skip*`/`unittest.expectedFailure`，或省略 `pytest.` 前缀的 `mark.skip`/`skipif`/`xfail` 等价写法）
 - **THEN** 该函数对应的候选记录附加信息标注命中信号「新增 skip/xfail」
+
+#### Scenario: 别名导入形式的跳过类标记不产生候选，属已知覆盖缺口
+
+- **WHEN** 本轮 commit 区间内，某既有测试函数新增了通过 `import ... as` 或 `from ... import ... as` 别名导入后使用的跳过类标记（如 `import pytest as pt` 后的 `@pt.mark.skip`，或 `from unittest import skip as s` 后的裸名装饰器 `@s(...)`），其字面拼写不落在「计入范围」固定清单内
+- **THEN** 该函数 MUST NOT 因此被列为候选；文档 MUST 如实声明这是本能力判定"不解析 import 绑定、只比对字面拼写"这一实现选择的已知覆盖缺口，与函数体内运行时调用缺口并列声明，不得暗示已支持任意别名形式
 
 #### Scenario: 新增模块级/class 级 pytestmark 视为其作用范围内既有测试函数新增跳过标记
 
@@ -155,36 +160,48 @@ npc MUST 新增一个 RESULT 结构化申报字段 `test_tampering_ack`（非 `n
 - **WHEN** 某条候选的 JSON 声明存在且 `path`/`qualified_id` 与候选键匹配，但 `reason` 或 `replacement_coverage` 为空
 - **THEN** 该条候选视为未覆盖，装订被拒绝
 
-### Requirement: 通过硬门的候选与申报内容 MUST 进入 review 输入并可追溯
+### Requirement: 通过硬门的候选与申报内容 MUST 进入 review 输入供其审查
 
-当候选集合非空且经完整申报后 `record_implement` / `record_fix` 成功装订时，npc MUST 把规范化的候选与申报——每条候选的 `path`、`qualified_id`、命中的 `signals`，以及对应申报的 `reason`、`replacement_coverage`——持久化为一份 JSON 文件；落点复用 `src/npc/focus.py` 既有的「阶段产出持久化 → focus 渲染时读取注入」机制（参照既有 `write_fixed_history_json`/`extract_fixed_history`/`render_fixed_history_section` 三者协作的形态），MUST NOT 新造一套并行的存储或传输通道。`focus.py::render` 渲染 round 0 与 round N 的 review focus 文本时，MUST 读取本轮可见范围内（round 0：仅 `implement` 阶段产出；round N（N>=1）：`implement` 阶段产出加此前 `fix-r1`..`fix-rN` 各阶段产出，凡文件存在即读取，缺失的轮次跳过不报错）全部已装订成功的候选申报文件，把每条候选的四项信息渲染进 focus 文本的一个独立段落，使 reviewer 的输入中含有这些内容且可逐条追溯到具体的 `(path, qualified_id)`。候选集合在某一轮为空（未触发硬门）时，该轮不产生对应的候选申报文件；若截至本轮可见范围内不存在任何候选申报文件，focus 文本 MUST NOT 出现该段落（与既有 `render_fixed_history_section` 对空列表返回空字符串的先例一致）。
+当候选集合非空且经完整申报后 `record_implement` / `record_fix` 成功装订时，npc MUST 在同一次装订成功的持久化步骤中做两件事：(a) 把规范化的候选与申报——每条候选的 `path`、`qualified_id`、命中的 `signals`，以及对应申报的 `reason`、`replacement_coverage`——持久化为一份 JSON 文件；落点复用 `src/npc/focus.py` 既有的「阶段产出持久化 → focus 渲染时读取注入」机制（参照既有 `write_fixed_history_json`/`extract_fixed_history`/`render_fixed_history_section` 三者协作的形态），MUST NOT 新造一套并行的存储或传输通道；(b) 在该 phase 的持久化状态中设置一个布尔标记（`test_tampering_candidates_written = true`），与 (a) 的文件写入同一事务完成。候选集合在某一轮为空（未触发硬门）时，该轮 MUST NOT 产生对应的候选申报文件，也 MUST NOT 设置该标记——标记缺失是"该轮候选集合为空、硬门未触发"这一状态的唯一合法表示。
 
-reviewer MUST 对该段落中出现的每条候选申报的合理性作出判断；判定某条申报的 `reason`/`replacement_coverage` 不成立（如声称的替代覆盖并不等价、理由与实际改动不符）MUST 能产生 blocking 级 finding。该判据与既有 `focus.py::STUB_AND_TEST_TAMPERING_BLOCKING`（既有测试被删除/注释/skip/断言弱化 MUST 视为 blocking）是同一族判据——本能力复用同一常量文案本体，MUST NOT 另建一份并行判据文案、MUST NOT 出现两处判据文案不一致或漂移。`focus.py::_output_requirements_block()` 的输出要求段落 MUST 明确指示 reviewer：若 focus 文本含候选申报段落，须依据该判据逐条评估每条声明，判定不成立的声明 MUST 计入 blocking finding，不因申报三要素形式齐全（已通过硬门）就自动免于评审。
+`focus.py::render` 渲染 round 0 与 round N 的 review focus 文本时，对本轮可见范围内的每个 phase（round 0：仅 `implement`；round N（N>=1）：`implement` 加 `fix-r1`..`fix-rN`），MUST 先读取该 phase 的 `test_tampering_candidates_written` 标记以决定如何处理：
 
-#### Scenario: 完整申报成功装订后候选与申报内容被持久化
+1. **标记不存在或为 false**：该轮候选集合为空，对应候选申报文件预期本就不存在——MUST 跳过，不读取、不报错，这是合法的正常状态。
+2. **标记为 true**：该轮曾触发硬门并成功装订，对应候选申报文件预期存在——MUST 尝试读取；若文件不存在，或文件存在但内容不是合法 JSON，视为"预期存在的历史证据丢失"（区别于第 1 种"该轮本就无候选"的合法缺失），MUST NOT 静默跳过、MUST NOT 当作空列表处理：focus 渲染 MUST 以结构化错误中止（与 `render()` 既有 `missing_implement_commit`/`project_context_missing` 两处错误路径同构），MUST NOT 在缺失这部分内容的情况下继续渲染出一份看似完整的 focus 文本。
+
+把每条候选的四项信息渲染进 focus 文本的一个独立段落，使 reviewer 的输入中含有这些内容且可逐条追溯到具体的 `(path, qualified_id)`。若截至本轮可见范围内不存在任何已成功装订的候选申报文件（全部 phase 的标记均不存在或为 false），focus 文本 MUST NOT 出现该段落（与既有 `render_fixed_history_section` 对空列表返回空字符串的先例一致）。
+
+**本要求的确定性保证止于"候选申报内容确定性地出现在 reviewer 的输入文本里"**。候选申报段落进入 focus 文本后，reviewer 可以依据既有 `focus.py::STUB_AND_TEST_TAMPERING_BLOCKING`（既有测试被删除/注释/skip/断言弱化 MUST 视为 blocking）判据对其中任意一条申报的合理性作出判断，判定不成立时可以产生 blocking 级 finding；该判据复用同一常量文案本体，MUST NOT 另建一份并行判据文案、MUST NOT 出现两处判据文案不一致或漂移。`focus.py::_output_requirements_block()` 的输出要求段落 MUST 指示 reviewer：若 focus 文本含候选申报段落，可依据该判据评估其中的声明，判定不成立的声明可计入 blocking finding。**npc MUST NOT 声称、也不得在任何文档表述中暗示"reviewer 已对每条候选申报作出裁决"这类可被读成能兑现的保证**——reviewer 是 LLM，其输出是一份 findings 列表，没有任何确定性手段能验证它是否逐条审查了每一条候选申报；系统不保证逐项覆盖，也 MUST NOT 新增任何"解析 reviewer 输出、与候选集合逐项比对"的核对机制去弥补这一点（那属于本 change 已裁决排除的 `category_recurrence` 式启发式核对）。
+
+#### Scenario: 完整申报成功装订后候选与申报内容被持久化，且持久化标记同步写入
 
 - **WHEN** 候选集合非空，`test_tampering_ack` 指向的 JSON 完整覆盖全部候选，`record_implement`（或 `record_fix`）成功装订
-- **THEN** npc MUST 把规范化候选（`path`/`qualified_id`/`signals`）与对应申报（`reason`/`replacement_coverage`）持久化为一份 JSON 文件，落点复用既有 `focus.py` 阶段产出持久化机制，不引入并行通道
+- **THEN** npc MUST 把规范化候选（`path`/`qualified_id`/`signals`）与对应申报（`reason`/`replacement_coverage`）持久化为一份 JSON 文件，落点复用既有 `focus.py` 阶段产出持久化机制，不引入并行通道；同一次持久化中该 phase 的 `test_tampering_candidates_written` 标记 MUST 被设置为 true
 
 #### Scenario: focus 渲染注入候选申报段落，可追溯到具体测试
 
-- **WHEN** 渲染某一轮的 review focus 文本，本轮可见范围内存在至少一份已装订成功的候选申报文件
+- **WHEN** 渲染某一轮的 review focus 文本，本轮可见范围内至少有一个 phase 的 `test_tampering_candidates_written` 标记为 true 且对应候选申报文件存在且合法
 - **THEN** focus 文本 MUST 含一个独立段落，逐条列出每条候选的 `path`、`qualified_id`、`signals`、`reason`、`replacement_coverage`
 
 #### Scenario: 候选申报段落为空时不出现在 focus 文本中
 
-- **WHEN** 本轮可见范围内不存在任何候选申报文件（因历次候选集合均为空，硬门从未触发）
-- **THEN** focus 文本 MUST NOT 出现候选申报段落
+- **WHEN** 本轮可见范围内全部 phase 的 `test_tampering_candidates_written` 标记均不存在或为 false（因历次候选集合均为空，硬门从未触发）
+- **THEN** focus 文本 MUST NOT 出现候选申报段落，MUST NOT 尝试读取任何候选申报文件
 
-#### Scenario: reviewer 对申报理由不成立的候选可产生 blocking finding
+#### Scenario: 标记为 true 但候选申报文件缺失或损坏时 focus 渲染 MUST fail-closed
+
+- **WHEN** 某 phase 的 `test_tampering_candidates_written` 标记为 true（该轮曾触发硬门并成功装订），但对应候选申报文件在渲染时不存在，或存在但内容不是合法 JSON
+- **THEN** `focus.py::render` MUST 中止渲染并返回结构化错误，MUST NOT 将其当作"该轮无候选"静默跳过，MUST NOT 继续渲染出一份缺失这部分内容却看似完整的 focus 文本
+
+#### Scenario: reviewer 对申报理由不成立的候选可以产生 blocking finding，但系统不保证逐项覆盖
 
 - **WHEN** reviewer 依据候选申报段落判断某条申报的 `reason`/`replacement_coverage` 在语义上不成立
-- **THEN** reviewer 的输出 MUST 能产生一条 blocking 级 finding，该判据与 `STUB_AND_TEST_TAMPERING_BLOCKING` 同源，MUST NOT 因申报三要素形式齐全就自动免于评审
+- **THEN** reviewer 的输出可以产生一条 blocking 级 finding，该判据与 `STUB_AND_TEST_TAMPERING_BLOCKING` 同源；系统不对"reviewer 是否已评估每一条候选申报"做任何确定性核验或保证，也 MUST NOT 新增此类核验机制
 
-#### Scenario: round N 的 review 输入累积此前各轮的候选申报
+#### Scenario: round N 的 review 输入累积此前各轮已持久化标记为真的候选申报
 
-- **WHEN** 审查 round N（N>=1）的累计 diff，此前 `implement` 与 `fix-r1`..`fix-rN` 各阶段均有已装订成功的候选申报文件
-- **THEN** focus 文本的候选申报段落 MUST 含全部这些文件中的候选申报，不遗漏跨轮次产生的候选
+- **WHEN** 审查 round N（N>=1）的累计 diff，此前 `implement` 与 `fix-r1`..`fix-rN` 各阶段中标记为 `test_tampering_candidates_written = true` 的阶段均有对应且合法的候选申报文件
+- **THEN** focus 文本的候选申报段落 MUST 含全部这些文件中的候选申报，不遗漏跨轮次产生的候选；标记为 false/不存在的阶段不参与本次累积
 
 ### Requirement: 检出基线为本轮 phase 自身的 commit 区间，不跨轮累计，且拒绝装订后的重入不得覆盖基线
 
