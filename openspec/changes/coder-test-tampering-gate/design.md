@@ -175,9 +175,25 @@ D-3 裁决原文写"`src/npc/coder.py::record_implement`/`record_fix`"。write �
 
 检出与申报核验作为 `_missing_required_keys` 之外的独立一步，在 commit 存在性/祖先链核验通过之后、`_do_phase_exit(status="done")` 之前执行；存在未覆盖候选时，走与 `rerun-tests-failed` 同构的失败路径：`_do_phase_exit(status="failed", extra={"reason": "test-tampering-undeclared", "candidates": [...]})`，返回体的 `candidates` 列出每个未覆盖候选的 `{"path", "qualified_id", "signals": [...]}`。
 
+## 候选申报接入 review 输入（fix round 4 新增，见 finding F1）
+
+**问题**：上一轮的 spec/design/tasks 全程声明"npc 不对申报内容做语义裁决，语义合理性留给 review"，但从未有任何一处规定 review 能看到、或必须评审这些申报内容——`test_tampering_ack` 指向的 JSON 文件只被 npc 用于覆盖率核验（是否逐项覆盖候选），核验通过后即被"抛弃"，从不进入 reviewer 的输入。这意味着 coder 只要把 `reason`/`replacement_coverage` 填成任意非空文本（例如"这个测试不再需要"/"已被移除"）就能通过硬门，而 reviewer 根本看不到这段文本、也无从对它作出判断——声明中的"分工"只落地了一半。
+
+**修复方案：复用既有 `focus.py` 阶段产出持久化 → focus 渲染注入机制，不新造并行通道**：
+
+1. **持久化候选申报**：`record_implement`/`record_fix` 成功装订（候选集合非空且完整申报，或候选集合为空无需申报）时，若本轮确有候选（即触发过硬门），在装订成功分支追加一步：把规范化候选（`path`/`qualified_id`/`signals`）与对应申报（`reason`/`replacement_coverage`，来自已校验通过的 ack JSON）合并，写入一份新的 JSON 文件——落点与命名和 `test_tampering_ack` 的 `ACK_PATH` 同构：
+   - `implement`：`<base>/test-tampering-candidates.json`
+   - `fix-rN`：`<base>/round-{N}.test-tampering-candidates.json`
+   候选集合为空的轮次不产生该文件（与 `fixed-history.json` 对无内容轮次不写入的先例一致）。这一步复用 `focus.py::write_fixed_history_json` 的同构写法（同一模块内新增一个姊妹函数，MUST NOT 引入新的持久化机制或存储位置约定）。
+2. **focus 渲染读取注入**：`focus.py` 新增 `extract_test_tampering_declarations(base, round_n)`（`extract_fixed_history` 的同构姊妹函数）：`round_n == 0` 时只读 `test-tampering-candidates.json`；`round_n >= 1` 时依次读取 `test-tampering-candidates.json` 与 `round-1.test-tampering-candidates.json` .. `round-{round_n}.test-tampering-candidates.json`，文件不存在的轮次跳过（不是错误）。新增 `render_test_tampering_section(items)`（`render_fixed_history_section` 的同构姊妹函数）：非空时渲染出一个独立 markdown 段落，逐条列出 `path`/`qualified_id`/`signals`/`reason`/`replacement_coverage`；空列表返回 `""`。`render()` 在拼接 `history_block` 的同一处逻辑追加拼接这一新段落（round 0 与 round N 模板均适用），不引入并行的渲染路径或第二套 focus 组装流程。
+3. **reviewer 判据复用同一常量，不新建平行判据**：`_output_requirements_block()` 的输出要求文案追加一行，明确指示 reviewer——若 focus 文本含候选申报段落，须依据既有 `STUB_AND_TEST_TAMPERING_BLOCKING` 常量逐条评估每条声明的合理性，不成立的声明 MUST 计入 blocking finding。实现上通过 f-string 直接插值 `STUB_AND_TEST_TAMPERING_BLOCKING` 常量本体（与既有 `_output_requirements_block()` 内"反 stub / 反删测判据：{STUB_AND_TEST_TAMPERING_BLOCKING}" 那一行是同一处引用同一常量），MUST NOT 另写一份文案相近但不逐字相同的判据说明——避免两处判据文案漂移。
+
+**范围边界（本轮刻意不做的事）**：只做"候选申报进入 review 输入 + reviewer 可裁决"这一条接线；MUST NOT 扩张硬门本身的检出范围（三类语法信号不变）；MUST NOT 新增 `npc verify` 子命令；MUST NOT 改动 `spec_report.py` 既有 warn 语义；MUST NOT 触碰 `max_rounds` / `verify-tests-rerun` 笼子 / telemetry cages / 自治理线机制；MUST NOT 引入除本节所述持久化文件与 focus 渲染拼接之外的任何新机制。
+
 ## Risks / Trade-offs
 
 - **误报**（如测试函数跨文件移动）：见「误报处理的口径」段——代价是一次低成本申报，不是阻塞，可接受。
 - **语言范围局限于 Python/pytest**：本仓库测试栈目前就是 pytest，v1 不引入多语言检出框架；若未来需要覆盖其它语言测试，需要独立 change 扩展信号提取器，不在本 change 范围内。
 - **`implement` 新增的 `phase_enter_head` 字段**是本 change 对既有持久化结构的唯一扩展点，需在 `tests/test_pipeline.py` 中显式覆盖该字段的写入/读取路径，避免它和 `change-wall-clock-budget` 新增的 `prior_attempts_duration_ms`/`attempt` 字段在 `_do_phase_enter` 的同一段 `mutate()` 逻辑里产生遗漏或冲突；同时需覆盖「reentry 不覆盖非空基线」路径（见「检出基线」一节 fix round 1 新增段落），确保该行为与既有 `attempt` 递增逻辑共存不冲突。
 - **`test_tampering_ack` 的 JSON 声明文件路径不匹配**：coder 若未按 `ACK_PATH` Runtime Variable 写入文件（如写到了别处、或干脆没写），npc 按设计将其等价于"候选全部未覆盖"处理——这是刻意的保守选择（宁可误拒要求补交，不信任 coder 自报路径），需在 coder 契约文案（任务 5）中把 `ACK_PATH` 的强制性讲清楚，避免误拒概率升高。
+- **候选申报段落使 focus 文本变长**：候选数量多、跨轮累积时段落会变长，但这是必要成本——省略这段内容等价于让 reviewer 在完全看不到申报文本的情况下被要求"信任硬门已经把关"，与本 change 的分工声明直接矛盾；且候选集合为空的绝大多数轮次不产生该文件，段落不出现，不构成常态负担（同「误报处理的口径」段"平时不打扰、异常才拦"的设计取向）。

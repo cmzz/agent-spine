@@ -155,6 +155,37 @@ npc MUST 新增一个 RESULT 结构化申报字段 `test_tampering_ack`（非 `n
 - **WHEN** 某条候选的 JSON 声明存在且 `path`/`qualified_id` 与候选键匹配，但 `reason` 或 `replacement_coverage` 为空
 - **THEN** 该条候选视为未覆盖，装订被拒绝
 
+### Requirement: 通过硬门的候选与申报内容 MUST 进入 review 输入并可追溯
+
+当候选集合非空且经完整申报后 `record_implement` / `record_fix` 成功装订时，npc MUST 把规范化的候选与申报——每条候选的 `path`、`qualified_id`、命中的 `signals`，以及对应申报的 `reason`、`replacement_coverage`——持久化为一份 JSON 文件；落点复用 `src/npc/focus.py` 既有的「阶段产出持久化 → focus 渲染时读取注入」机制（参照既有 `write_fixed_history_json`/`extract_fixed_history`/`render_fixed_history_section` 三者协作的形态），MUST NOT 新造一套并行的存储或传输通道。`focus.py::render` 渲染 round 0 与 round N 的 review focus 文本时，MUST 读取本轮可见范围内（round 0：仅 `implement` 阶段产出；round N（N>=1）：`implement` 阶段产出加此前 `fix-r1`..`fix-rN` 各阶段产出，凡文件存在即读取，缺失的轮次跳过不报错）全部已装订成功的候选申报文件，把每条候选的四项信息渲染进 focus 文本的一个独立段落，使 reviewer 的输入中含有这些内容且可逐条追溯到具体的 `(path, qualified_id)`。候选集合在某一轮为空（未触发硬门）时，该轮不产生对应的候选申报文件；若截至本轮可见范围内不存在任何候选申报文件，focus 文本 MUST NOT 出现该段落（与既有 `render_fixed_history_section` 对空列表返回空字符串的先例一致）。
+
+reviewer MUST 对该段落中出现的每条候选申报的合理性作出判断；判定某条申报的 `reason`/`replacement_coverage` 不成立（如声称的替代覆盖并不等价、理由与实际改动不符）MUST 能产生 blocking 级 finding。该判据与既有 `focus.py::STUB_AND_TEST_TAMPERING_BLOCKING`（既有测试被删除/注释/skip/断言弱化 MUST 视为 blocking）是同一族判据——本能力复用同一常量文案本体，MUST NOT 另建一份并行判据文案、MUST NOT 出现两处判据文案不一致或漂移。`focus.py::_output_requirements_block()` 的输出要求段落 MUST 明确指示 reviewer：若 focus 文本含候选申报段落，须依据该判据逐条评估每条声明，判定不成立的声明 MUST 计入 blocking finding，不因申报三要素形式齐全（已通过硬门）就自动免于评审。
+
+#### Scenario: 完整申报成功装订后候选与申报内容被持久化
+
+- **WHEN** 候选集合非空，`test_tampering_ack` 指向的 JSON 完整覆盖全部候选，`record_implement`（或 `record_fix`）成功装订
+- **THEN** npc MUST 把规范化候选（`path`/`qualified_id`/`signals`）与对应申报（`reason`/`replacement_coverage`）持久化为一份 JSON 文件，落点复用既有 `focus.py` 阶段产出持久化机制，不引入并行通道
+
+#### Scenario: focus 渲染注入候选申报段落，可追溯到具体测试
+
+- **WHEN** 渲染某一轮的 review focus 文本，本轮可见范围内存在至少一份已装订成功的候选申报文件
+- **THEN** focus 文本 MUST 含一个独立段落，逐条列出每条候选的 `path`、`qualified_id`、`signals`、`reason`、`replacement_coverage`
+
+#### Scenario: 候选申报段落为空时不出现在 focus 文本中
+
+- **WHEN** 本轮可见范围内不存在任何候选申报文件（因历次候选集合均为空，硬门从未触发）
+- **THEN** focus 文本 MUST NOT 出现候选申报段落
+
+#### Scenario: reviewer 对申报理由不成立的候选可产生 blocking finding
+
+- **WHEN** reviewer 依据候选申报段落判断某条申报的 `reason`/`replacement_coverage` 在语义上不成立
+- **THEN** reviewer 的输出 MUST 能产生一条 blocking 级 finding，该判据与 `STUB_AND_TEST_TAMPERING_BLOCKING` 同源，MUST NOT 因申报三要素形式齐全就自动免于评审
+
+#### Scenario: round N 的 review 输入累积此前各轮的候选申报
+
+- **WHEN** 审查 round N（N>=1）的累计 diff，此前 `implement` 与 `fix-r1`..`fix-rN` 各阶段均有已装订成功的候选申报文件
+- **THEN** focus 文本的候选申报段落 MUST 含全部这些文件中的候选申报，不遗漏跨轮次产生的候选
+
 ### Requirement: 检出基线为本轮 phase 自身的 commit 区间，不跨轮累计，且拒绝装订后的重入不得覆盖基线
 
 检出的 commit 区间基线 MUST 限定在本轮 phase 自身范围内：`implement` 使用该 phase 进入时捕获的基线 HEAD 到本轮 commit；`fix-rN` 使用上一 phase（`implement` 或 `fix-r(N-1)`）已落盘的 commit 到本轮 commit。检出 MUST NOT 使用整个 change 从创建以来的原始 HEAD 作为基线做跨轮累计比较。

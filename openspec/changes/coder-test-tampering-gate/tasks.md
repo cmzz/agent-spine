@@ -108,7 +108,23 @@ $ rg -n "categories_scanned=|regressions_added=" plugins/agent-spine/agents/spin
 - [ ] 6.1 撰写 `openspec/specs/coder-test-tampering-gate/spec.md`（write 轮同批产出，见该文件）
 - [ ] 6.2 `openspec validate coder-test-tampering-gate --type change --strict` 通过
 
-## 7. 全量回归
+## 7. 候选申报接入 review 输入（fix round 4 新增，见 finding F1）
 
-- [ ] 7.1 `uv run pytest -q` 全量通过（含 1-6 全部新增测试与既有 1200+ 测试无回归）
-- [ ] 7.2 `rg -n "RESULT_REQUIRED_KEYS" --type py | wc -l` 与任务 0 落点清单枚举结果（32）比对：若数值有变化，须能逐项解释差异来源（例如新增测试文件贡献的匹配行）
+（本节修复上一轮 spec 语义评审指出的缺口：申报内容被声称"交由 review 裁决"，但此前从未规定 reviewer 能看到或必须评审这些内容。落点复用 `src/npc/focus.py` 既有的阶段产出持久化 → focus 渲染注入机制，MUST NOT 新造并行通道，详见 design.md「候选申报接入 review 输入」。）
+
+- [ ] 7.1 新增失败测试（`tests/test_pipeline.py`）：候选集合非空且完整申报，`record_implement` 成功装订（`status="done"`）后，`<base>/test-tampering-candidates.json` 存在，内容为 JSON 数组，每项含 `path`/`qualified_id`/`signals`/`reason`/`replacement_coverage`，`signals`/`path`/`qualified_id` 与检出候选一致，`reason`/`replacement_coverage` 与对应 ack JSON 声明一致
+- [ ] 7.2 新增失败测试：`record_fix` 对应等价场景，落点 `<base>/round-{N}.test-tampering-candidates.json`
+- [ ] 7.3 新增失败测试：候选集合为空（本轮硬门未触发）时，装订成功但不产生候选申报持久化文件（既不写 `test-tampering-candidates.json` 也不写 `round-{N}.test-tampering-candidates.json`）
+- [ ] 7.4 新增失败测试（`tests/test_focus.py`）：`extract_test_tampering_declarations(base, round_n=0)` 在 `test-tampering-candidates.json` 存在时返回其内容对应的列表；文件不存在时返回空列表，不抛异常
+- [ ] 7.5 新增失败测试：`extract_test_tampering_declarations(base, round_n=N)`（N>=1）依次合并 `test-tampering-candidates.json`（若存在）与 `round-1.test-tampering-candidates.json` .. `round-{N}.test-tampering-candidates.json`（凡存在即读取，任一轮次文件缺失时跳过该轮次不报错，不影响其余轮次的读取）
+- [ ] 7.6 新增失败测试：`render_test_tampering_section(items)`——非空列表渲染出含标题与每条候选四项信息（`path`/`qualified_id`/`signals`/`reason`/`replacement_coverage`）的独立 markdown 段；空列表返回 `""`
+- [ ] 7.7 新增失败测试：`focus.render` 渲染 round 0 focus 文本时，若 `extract_test_tampering_declarations` 返回非空列表，输出文本中含渲染出的候选申报段落；返回空列表时文本中不含该段落
+- [ ] 7.8 新增失败测试：`focus.render` 渲染 round N（N>=1）focus 文本时同 7.7 语义，验证跨轮累积（round 1 与 round 2 各自产生候选申报文件时，round 2 review 的 focus 文本 MUST 同时含两轮的候选申报内容）
+- [ ] 7.9 新增失败测试：`_output_requirements_block()` 返回文本中含对候选申报段落的评估指示，且该指示引用的判据文案与 `STUB_AND_TEST_TAMPERING_BLOCKING` 常量逐字一致（断言指示文本内嵌套包含该常量的完整字符串值，不是改写或摘要）
+- [ ] 7.10 落地：`record_implement`/`record_fix` 成功装订分支（候选集合非空且完整申报）新增候选申报持久化写入，复用 `write_fixed_history_json` 同构写法；`focus.py` 新增 `extract_test_tampering_declarations`/`render_test_tampering_section` 两个同构姊妹函数，并接入 `render()` 的 round 0 / round N 段落拼接逻辑（与现有 `fixed_history_md` 拼接同一处，不新增并行拼接路径）；`_output_requirements_block()` 追加对候选申报段落的评估指示，指示文案通过 f-string 直接插值 `STUB_AND_TEST_TAMPERING_BLOCKING` 常量本体
+- [ ] 7.11 运行 7.1-7.9 新增测试全量确认通过
+
+## 8. 全量回归
+
+- [ ] 8.1 `uv run pytest -q` 全量通过（含 1-7 全部新增测试与既有 1200+ 测试无回归）
+- [ ] 8.2 `rg -n "RESULT_REQUIRED_KEYS" --type py | wc -l` 与任务 0 落点清单枚举结果（32）比对：若数值有变化，须能逐项解释差异来源（例如新增测试文件贡献的匹配行）
