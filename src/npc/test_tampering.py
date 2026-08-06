@@ -202,24 +202,34 @@ def _pytestmark_has_skip(value: ast.expr) -> bool:
     return False
 
 
+def _final_pytestmark_skip(body: list[ast.stmt]) -> bool:
+    """按语句顺序跟踪 ``pytestmark`` 的**最终直接赋值**（F7，round-1 fix）。
+
+    Python 变量赋值是覆盖语义：同一作用域内 ``pytestmark`` 被多次直接赋值时，
+    只有按源码顺序最后一条赋值决定其运行期取值。此前实现用"任一次赋值命中
+    skip 类 marker 即永久置 True"的 OR 累加语义，会把"先赋 skip、后来又赋回
+    空列表（即取消跳过）"误判为仍然跳过，也会漏检相反方向（先空、后 skip）。
+    这里改为只看顺序上最后一条**直接**（非条件分支内）``pytestmark = ...``
+    语句的取值，与 spec「该赋值语句...新增时视为...」的单数语义一致。
+    """
+    result = False
+    for node in body:
+        rhs = _is_pytestmark_assign(node)
+        if rhs is not None:
+            result = _pytestmark_has_skip(rhs)
+    return result
+
+
 def _skip_scope(tree: ast.Module) -> dict[str, bool]:
     """每个 qualified_test_id → 是否命中"计入范围"跳过类标记（含 pytestmark 展开）。"""
-    module_skip = False
-    for node in tree.body:
-        rhs = _is_pytestmark_assign(node)
-        if rhs is not None and _pytestmark_has_skip(rhs):
-            module_skip = True
+    module_skip = _final_pytestmark_skip(tree.body)
 
     result: dict[str, bool] = {}
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
             result[node.name] = module_skip or _has_skip_decorator(node)
         elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
-            class_skip = module_skip
-            for sub in node.body:
-                rhs = _is_pytestmark_assign(sub)
-                if rhs is not None and _pytestmark_has_skip(rhs):
-                    class_skip = True
+            class_skip = module_skip or _final_pytestmark_skip(node.body)
             for sub in node.body:
                 if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.name.startswith("test"):
                     result[f"{node.name}::{sub.name}"] = class_skip or _has_skip_decorator(sub)
@@ -338,39 +348,47 @@ def load_ack_declarations(ack_path: Path) -> list[Any] | None:
     return data
 
 
-def _covered_keys(declarations: list[Any] | None) -> set[tuple[str, str]]:
-    covered: set[tuple[str, str]] = set()
+def _verified_declaration_map(declarations: list[Any] | None) -> dict[tuple[str, str], dict[str, Any]]:
+    """构建 ``(path, qualified_id) -> 已验证声明`` 的唯一映射。
+
+    F2（round-1 fix）：覆盖检查与合并阶段此前各自扫描 ``declarations``、判据不一致——
+    覆盖检查只要任一同键声明有效就判定覆盖，合并阶段却无条件取第一条（哪怕它是空值）。
+    这里改为单一权威映射，两处调用方复用同一份结果：
+    - 同一 ``(path, qualified_id)`` 键出现超过一次（无论有效与否）的一律视为**未覆盖**
+      （拒绝重复声明，fail-closed），避免"无效项排在有效项之前"被合并阶段悄悄采用。
+    - 只有恰好出现一次、且三要素（path/qualified_id 非空字符串 + reason/replacement_coverage
+      非空字符串）齐全的声明，才进入映射。
+    """
     if not isinstance(declarations, list):
-        return covered
+        return {}
+    seen_keys: dict[tuple[str, str], int] = {}
+    candidates_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     for item in declarations:
         if not isinstance(item, dict):
             continue
         path = item.get("path")
         qid = item.get("qualified_id")
-        reason = item.get("reason")
-        repl = item.get("replacement_coverage")
         if not (isinstance(path, str) and path and isinstance(qid, str) and qid):
             continue
+        key = (path, qid)
+        seen_keys[key] = seen_keys.get(key, 0) + 1
+        reason = item.get("reason")
+        repl = item.get("replacement_coverage")
         if isinstance(reason, str) and reason.strip() and isinstance(repl, str) and repl.strip():
-            covered.add((path, qid))
-    return covered
+            candidates_by_key[key] = item
+    return {
+        key: decl
+        for key, decl in candidates_by_key.items()
+        if seen_keys.get(key, 0) == 1
+    }
 
 
 def uncovered_candidates(
     candidates: list[dict[str, Any]], declarations: list[Any] | None
 ) -> list[dict[str, Any]]:
-    """候选集合中未被 JSON 声明完整覆盖（三要素齐全）的子集，保序。"""
-    covered = _covered_keys(declarations)
-    return [c for c in candidates if (c["path"], c["qualified_id"]) not in covered]
-
-
-def _declaration_for(declarations: list[Any] | None, path: str, qid: str) -> dict[str, Any] | None:
-    if not isinstance(declarations, list):
-        return None
-    for item in declarations:
-        if isinstance(item, dict) and item.get("path") == path and item.get("qualified_id") == qid:
-            return item
-    return None
+    """候选集合中未被 JSON 声明完整覆盖（三要素齐全、键不重复）的子集，保序。"""
+    verified = _verified_declaration_map(declarations)
+    return [c for c in candidates if (c["path"], c["qualified_id"]) not in verified]
 
 
 def merge_candidates_and_declarations(
@@ -378,12 +396,14 @@ def merge_candidates_and_declarations(
 ) -> list[dict[str, Any]]:
     """把候选（path/qualified_id/signals）与对应申报（reason/replacement_coverage）合并。
 
-    调用前提：候选集合已经过 :func:`uncovered_candidates` 校验为全部覆盖，
-    因此这里每条候选都能在 declarations 中找到匹配声明。
+    调用前提：候选集合已经过 :func:`uncovered_candidates` 校验为全部覆盖，因此这里
+    每条候选都能在 :func:`_verified_declaration_map` 中找到匹配的、唯一的有效声明——
+    与覆盖检查复用同一份映射，杜绝两处判据不一致。
     """
+    verified = _verified_declaration_map(declarations)
     out: list[dict[str, Any]] = []
     for c in candidates:
-        decl = _declaration_for(declarations, c["path"], c["qualified_id"]) or {}
+        decl = verified.get((c["path"], c["qualified_id"])) or {}
         out.append(
             {
                 "path": c["path"],

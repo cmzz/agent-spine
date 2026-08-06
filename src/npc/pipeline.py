@@ -159,6 +159,12 @@ def _ensure_phase_in_progress(
         }
         # round-2 fix F1：搬运 timeout_retries/timeout_last_ts，见 _carry_timeout_retry_metadata。
         _carry_timeout_retry_metadata(existing, new_phase)
+        # F1（round-1 fix，coder-test-tampering-gate，同一 root-cause 的第二落点）：
+        # 本函数与 _do_phase_exit 一样会整体重建 phases[phase]，implement phase 的
+        # phase_enter_head 基线同样必须被搬运，否则主 session 漏调显式 phase enter
+        # 触发本兜底路径时会静默丢失基线，重入后硬门可被绕过。
+        if phase == "implement" and existing and existing.get("phase_enter_head"):
+            new_phase["phase_enter_head"] = existing["phase_enter_head"]
         phases[phase] = new_phase
 
     _state.update_state(p.state_json, p.state_md, mutate)
@@ -426,6 +432,14 @@ def _do_phase_exit(
             new_phase["attempt"] = cur["attempt"]
         if "prior_attempts_duration_ms" in cur:
             new_phase["prior_attempts_duration_ms"] = cur["prior_attempts_duration_ms"]
+        # F1（round-1 fix，coder-test-tampering-gate）：phase_enter_head 是测试篡改
+        # 硬门的检出基线（design「基线的重入语义」），只在 _do_phase_enter 首次捕获，
+        # 此后任何原因的 phase exit（含硬门拒绝装订产生的 status="failed"）都 MUST
+        # 原样保留非空值，否则下一次 _do_phase_enter 读到的 `existing` 里该字段已
+        # 丢失，会误判"从未捕获"而用重入时刻的新 HEAD 重新捕获，导致此前已产生的
+        # 候选 commit 被排除出下一次检出区间，硬门被绕过。
+        if cur.get("phase_enter_head"):
+            new_phase["phase_enter_head"] = cur["phase_enter_head"]
         # round-2 fix F1（三处重建 phases[phase] 的调用点必须共享同一份搬运契约，
         # 见 _carry_timeout_retry_metadata）：即便本次是最终成功收尾，也不清空
         # 已发生过的 timeout 元数据——保留可观测性，且避免未来若该 phase 记录
@@ -2024,6 +2038,23 @@ def _test_tampering_gate_and_finalize(
             p, seq, phase, status="done", extra=full_extra, progress_updates=done_progress_updates,
         )
     except Exception as exc:  # noqa: BLE001 - 第二步（状态标记写入）失败，尝试补偿第一步
+        # F8（round-1 fix，partial-failure）：`_do_phase_exit` 内部先 `_state.update_state`
+        # 落盘、再 append events / telemetry emit；后两步任一失败都会让本 except 命中，
+        # 但这时状态其实**已经**成功持久化为 status="done" + candidates_written=true。
+        # 此前实现无条件把这种情况当作"状态完全未写入"处理，盲目删除已提交状态所依赖
+        # 的候选文件、并把已经是 done 的 phase 记录覆盖回 failed——这会在磁盘上产生
+        # `test_tampering_candidates_written=true` 却无对应文件的不一致。修复：先重新
+        # 读取持久化状态核对，仅当确认**未**成功持久化时才执行补偿删除+改判失败。
+        persisted = _read_persisted_test_tampering_phase(p, seq, phase)
+        if (
+            persisted.get("status") == "done"
+            and persisted.get("test_tampering_candidates_written") is True
+            and persisted.get("test_tampering_candidates_count") == len(merged)
+        ):
+            # 第一步（state.json 落盘）其实已经成功；异常来自其后的 events/telemetry
+            # 副作用。候选文件与状态已经一致，MUST NOT 删除文件或改判失败——否则会把
+            # 一次真正成功的装订误判为失败，并留下"状态说 done、文件却被误删"的新不一致。
+            return success_result
         try:
             candidates_path.unlink()
             compensated = True
@@ -2061,6 +2092,21 @@ def _test_tampering_gate_and_finalize(
             **extras,
         }
     return success_result
+
+
+def _read_persisted_test_tampering_phase(p: _paths.Paths, seq: int, phase: str) -> dict:
+    """重新读取磁盘上已持久化的 phase 记录（F8 补偿前核对用）。
+
+    读取本身失败（state.json 损坏/不可读）时保守返回空 dict——调用方据此走"未确认
+    已持久化"分支，与此前 fail-closed 的补偿路径一致，不会因为核对步骤本身出错而
+    放大误判为"已成功"。
+    """
+    try:
+        state = _state.read_state(p.state_json)
+        entry = _get_entry(state, seq)
+        return dict((entry.get("phases") or {}).get(phase) or {})
+    except Exception:  # noqa: BLE001 - 核对失败保守降级，不掩盖原始异常路径
+        return {}
 
 
 def record_implement(

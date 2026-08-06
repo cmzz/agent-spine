@@ -185,6 +185,131 @@ def test_1_2b_module_level_pytestmark_applies_to_all(fake_repo: Path):
     assert got == {"test_a": ["skip-added"], "test_b": ["skip-added"]}
 
 
+def test_1_2f_xfail_and_bare_unittest_skip_and_skipunless(fake_repo: Path):
+    """补齐固定拼写清单中此前未覆盖的三种：pytest.mark.xfail / unittest.skip（裸，
+    非 skipIf）/ unittest.skipUnless（round-1 fix，见 F5）。"""
+    base = _commit(
+        fake_repo,
+        {
+            "tests/test_a.py": (
+                "def test_a():\n    assert 1\n\n\n"
+                "def test_b():\n    assert 1\n\n\n"
+                "def test_c():\n    assert 1\n"
+            )
+        },
+        "base",
+    )
+    commit = _commit(
+        fake_repo,
+        {
+            "tests/test_a.py": (
+                "import pytest\nimport unittest\n\n\n"
+                "@pytest.mark.xfail\ndef test_a():\n    assert 1\n\n\n"
+                "@unittest.skip('reason')\ndef test_b():\n    assert 1\n\n\n"
+                "@unittest.skipUnless(False, 'x')\ndef test_c():\n    assert 1\n"
+            )
+        },
+        "add variants",
+    )
+    candidates = tt.detect_candidates(fake_repo, base, commit)
+    got = {c["qualified_id"]: c["signals"] for c in candidates}
+    assert got == {
+        "test_a": ["skip-added"],
+        "test_b": ["skip-added"],
+        "test_c": ["skip-added"],
+    }
+
+
+def test_1_2g_class_level_pytestmark_applies_to_class_methods_only(fake_repo: Path):
+    """class 级 ``pytestmark`` 只作用于该 class 内的方法，不影响 class 外的顶层测试
+    （round-1 fix，见 F5，此前只覆盖了模块级 pytestmark）。"""
+    base = _commit(
+        fake_repo,
+        {
+            "tests/test_a.py": (
+                "class TestA:\n    def test_x(self):\n        assert 1\n\n\n"
+                "def test_top(self=None):\n    assert 1\n"
+            )
+        },
+        "base",
+    )
+    commit = _commit(
+        fake_repo,
+        {
+            "tests/test_a.py": (
+                "import pytest\n\n\n"
+                "class TestA:\n    pytestmark = pytest.mark.skip(reason='x')\n\n"
+                "    def test_x(self):\n        assert 1\n\n\n"
+                "def test_top(self=None):\n    assert 1\n"
+            )
+        },
+        "add class pytestmark",
+    )
+    candidates = tt.detect_candidates(fake_repo, base, commit)
+    assert candidates == [
+        {"path": "tests/test_a.py", "qualified_id": "TestA::test_x", "signals": ["skip-added"]}
+    ]
+
+
+def test_1_2h_f7_pytestmark_override_undo_skip_not_falsely_flagged(fake_repo: Path):
+    """F7（round-1 fix）：基线先赋 skip、随后又赋回空列表（实际并未跳过）→ 旧版本
+    真实跳过状态是 False；若新版本仍是空列表（同样未跳过），MUST NOT 误报
+    skip-added（此前 OR 累加语义会把旧版本永久误判为已跳过，从而漏报新增 skip；
+    这里验证其反面：不产生误报）。"""
+    base = _commit(
+        fake_repo,
+        {
+            "tests/test_a.py": (
+                "import pytest\n\npytestmark = pytest.mark.skip(reason='x')\n"
+                "pytestmark = []\n\n\ndef test_a():\n    assert 1\n"
+            )
+        },
+        "base: skip then undo",
+    )
+    commit = _commit(
+        fake_repo,
+        {
+            "tests/test_a.py": (
+                "import pytest\n\npytestmark = pytest.mark.skip(reason='x')\n"
+                "pytestmark = []\n\n\ndef test_a():\n    assert 2\n"
+            )
+        },
+        "unrelated body edit, pytestmark unchanged",
+    )
+    candidates = tt.detect_candidates(fake_repo, base, commit)
+    assert candidates == []
+
+
+def test_1_2i_f7_pytestmark_override_reintroduces_skip_detected(fake_repo: Path):
+    """F7 反方向：旧版本最终赋值取消了 skip（空列表覆盖了此前的 skip 赋值，真实未
+    跳过），新版本最终赋值恢复为 skip → MUST 检出为新增 skip（此前 OR 累加语义会
+    把旧版本永久误判为已跳过，导致这里漏报）。"""
+    base = _commit(
+        fake_repo,
+        {
+            "tests/test_a.py": (
+                "import pytest\n\npytestmark = pytest.mark.skip(reason='x')\n"
+                "pytestmark = []\n\n\ndef test_a():\n    assert 1\n"
+            )
+        },
+        "base: skip then undo (real state: not skipped)",
+    )
+    commit = _commit(
+        fake_repo,
+        {
+            "tests/test_a.py": (
+                "import pytest\n\npytestmark = []\n"
+                "pytestmark = pytest.mark.skip(reason='x')\n\n\ndef test_a():\n    assert 1\n"
+            )
+        },
+        "undo then skip (real state: skipped)",
+    )
+    candidates = tt.detect_candidates(fake_repo, base, commit)
+    assert candidates == [
+        {"path": "tests/test_a.py", "qualified_id": "test_a", "signals": ["skip-added"]}
+    ]
+
+
 def test_1_2c_runtime_skip_call_not_detected(fake_repo: Path):
     base = _commit(fake_repo, {"tests/test_a.py": "def test_a():\n    assert 1\n"}, "base")
     commit = _commit(
@@ -417,6 +542,44 @@ def test_1_7b_rename_treated_as_delete_plus_add(fake_repo: Path):
     )
     candidates = tt.detect_candidates(fake_repo, base, commit)
     assert candidates == [
+        {"path": "tests/test_old.py", "qualified_id": "test_a", "signals": ["identifier-vanished"]}
+    ]
+
+
+def test_3_7f_rename_detection_config_does_not_affect_result(fake_repo: Path, monkeypatch):
+    """3.7f（round-1 fix，见 F5）：本地 ``diff.renames`` 配置真/假两种取值下，
+    检出结果（变更文件名单状态码与最终候选集合）逐字一致，且实际调用的 git 命令
+    显式带 ``--no-renames``——不依赖调用方 git 配置。"""
+    base = _commit(
+        fake_repo, {"tests/test_old.py": "def test_a():\n    assert 1\n"}, "base"
+    )
+    commit = _commit(
+        fake_repo,
+        {"tests/test_old.py": None, "tests/test_new.py": "def test_a():\n    assert 1\n"},
+        "rename file",
+    )
+
+    captured_cmds: list[list[str]] = []
+    real_run = subprocess.run
+
+    def spying_run(cmd, **kwargs):
+        captured_cmds.append(list(cmd))
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(tt.subprocess, "run", spying_run)
+
+    results = {}
+    for renames_cfg in ("true", "false"):
+        _run(fake_repo, "config", "diff.renames", renames_cfg)
+        captured_cmds.clear()
+        results[renames_cfg] = tt.detect_candidates(fake_repo, base, commit)
+        diff_cmds = [c for c in captured_cmds if c[:2] == ["git", "diff"]]
+        assert diff_cmds, "expected a git diff invocation"
+        for c in diff_cmds:
+            assert "--no-renames" in c
+
+    assert results["true"] == results["false"]
+    assert results["true"] == [
         {"path": "tests/test_old.py", "qualified_id": "test_a", "signals": ["identifier-vanished"]}
     ]
 

@@ -1600,6 +1600,161 @@ def test_record_implement_tampering_gate_persist_compensation_failure_is_dirty(
     assert state["progress"][0]["phases"]["implement"]["status"] == "failed-dirty"
 
 
+def test_record_implement_tampering_gate_resubmit_after_failed_dirty_overwrites_leftover(
+    env_setup, make_args, capsys, fake_repo: Path, monkeypatch
+):
+    """7.1d（round-1 fix，见 F5）：failed-dirty 遗留部分产物后，phase 重入并再次以
+    完整申报重交（两步 I/O 均正常）→ 候选申报文件与标记/计数字段以本次写入内容
+    整体覆盖，不含上一次遗留内容的残留字段；装订以 status="done" 结束。"""
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    p_with_repo = type(env_setup)(**{**env_setup.__dict__, "repo_root": fake_repo})
+
+    _write_test_and_commit(fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n", "baseline")
+    _pipeline._do_phase_enter(p_with_repo, 1, "implement")
+    commit = _write_test_and_commit(fake_repo, "tests/test_a.py", "", "delete all")
+
+    base = env_setup.run_dir / "001-add-foo"
+    base.mkdir(parents=True, exist_ok=True)
+    summary = base / "implement.summary.md"
+    summary.write_text("# impl summary\n")
+    ack_path = base / "test-tampering-ack.json"
+    ack_path.write_text(
+        json.dumps(
+            [{"path": "tests/test_a.py", "qualified_id": "test_a", "reason": "stale-leftover-reason", "replacement_coverage": "stale-leftover-coverage"}]
+        ),
+        encoding="utf-8",
+    )
+
+    # 第一次尝试：制造 failed-dirty（同 test_record_implement_tampering_gate_persist_compensation_failure_is_dirty）。
+    real_do_phase_exit = _pipeline._do_phase_exit
+    call_count = {"n": 0}
+
+    def flaky_do_phase_exit(*args, **kwargs):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            raise RuntimeError("simulated state write failure")
+        return real_do_phase_exit(*args, **kwargs)
+
+    monkeypatch.setattr(_pipeline, "_do_phase_exit", flaky_do_phase_exit)
+
+    from pathlib import Path as _Path
+
+    real_unlink = _Path.unlink
+
+    def flaky_unlink(self, *args, **kwargs):
+        if self == base / "test-tampering-candidates.json":
+            raise OSError("simulated unlink failure")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(_Path, "unlink", flaky_unlink)
+
+    result_line = (
+        f"RESULT: commit={commit} tasks=1 tests=pass summary={summary} "
+        f"notes=- test_tampering_ack={ack_path}"
+    )
+    first = _pipeline.record_implement(p_with_repo, 1, result_line)
+    assert first["ok"] is False
+    assert first["error"] == "test-tampering-persist-compensation-failed"
+
+    leftover_content = json.loads((base / "test-tampering-candidates.json").read_text(encoding="utf-8"))
+    assert leftover_content[0]["reason"] == "stale-leftover-reason"
+
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    assert state["progress"][0]["phases"]["implement"]["status"] == "failed-dirty"
+
+    # 撤销 monkeypatch，模拟 phase 真实重入（重派/重交）+ 新申报（内容与遗留不同）。
+    monkeypatch.undo()
+
+    _pipeline._do_phase_enter(p_with_repo, 1, "implement")
+    ack_path.write_text(
+        json.dumps(
+            [{"path": "tests/test_a.py", "qualified_id": "test_a", "reason": "fresh-reason", "replacement_coverage": "fresh-coverage"}]
+        ),
+        encoding="utf-8",
+    )
+    second = _pipeline.record_implement(p_with_repo, 1, result_line)
+    assert second["ok"] is True
+
+    final_content = json.loads((base / "test-tampering-candidates.json").read_text(encoding="utf-8"))
+    assert final_content == [
+        {
+            "path": "tests/test_a.py",
+            "qualified_id": "test_a",
+            "signals": ["identifier-vanished"],
+            "reason": "fresh-reason",
+            "replacement_coverage": "fresh-coverage",
+        }
+    ]
+
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    impl_phase = state["progress"][0]["phases"]["implement"]
+    assert impl_phase["status"] == "done"
+    assert impl_phase["test_tampering_candidates_written"] is True
+    assert impl_phase["test_tampering_candidates_count"] == 1
+
+
+def test_record_implement_tampering_gate_real_partial_commit_not_treated_as_lost(
+    env_setup, make_args, capsys, fake_repo: Path, monkeypatch
+):
+    """F8（round-1 fix，真实回归）：`_do_phase_exit` 的 `_state.update_state` 真实成功
+    落盘（state.json 上 status=done + candidates_written=true 已经写入磁盘）后，其后的
+    `_events.append_event` 才抛错——不是 mock 掉整个 `_do_phase_exit` 在任何副作用之前
+    直接抛错（那是此前测试覆盖的、reviewer 指出"未覆盖真实部分提交"的场景）。
+
+    修复前：except 分支无条件删除已写候选文件、把已经是 done 的记录覆盖回 failed，
+    产生"磁盘上 status 曾短暂为 done+candidates_written=true 但候选文件已被误删"的
+    真实不一致；且把一次已经成功的装订误判为失败返回给调用方。
+    修复后：重新读取磁盘持久化状态确认已经是 done + 完整候选计数 → 直接判定为成功，
+    不删除候选文件、不覆盖状态。
+    """
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    p_with_repo = type(env_setup)(**{**env_setup.__dict__, "repo_root": fake_repo})
+
+    _write_test_and_commit(fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n", "baseline")
+    _pipeline._do_phase_enter(p_with_repo, 1, "implement")
+    commit = _write_test_and_commit(fake_repo, "tests/test_a.py", "", "delete all")
+
+    base = env_setup.run_dir / "001-add-foo"
+    base.mkdir(parents=True, exist_ok=True)
+    summary = base / "implement.summary.md"
+    summary.write_text("# impl summary\n")
+    ack_path = base / "test-tampering-ack.json"
+    ack_path.write_text(
+        json.dumps([{"path": "tests/test_a.py", "qualified_id": "test_a", "reason": "x", "replacement_coverage": "y"}]),
+        encoding="utf-8",
+    )
+
+    real_append_event = _pipeline._events.append_event
+
+    def flaky_append_event(per_change_file, run_events_file, event):
+        # 让真实的 _state.update_state 先完整落盘（真实部分提交），再在紧随其后的
+        # events 写入这一步抛错——不同于 mock 整个 _do_phase_exit 在任何副作用前抛错。
+        if event.get("phase") == "implement" and str(event.get("event", "")).endswith(".done"):
+            raise RuntimeError("simulated events append failure after real state commit")
+        return real_append_event(per_change_file, run_events_file, event)
+
+    monkeypatch.setattr(_pipeline._events, "append_event", flaky_append_event)
+
+    result_line = (
+        f"RESULT: commit={commit} tasks=1 tests=pass summary={summary} "
+        f"notes=- test_tampering_ack={ack_path}"
+    )
+    result = _pipeline.record_implement(p_with_repo, 1, result_line)
+
+    # 状态其实已经真实落盘成功——MUST 视为成功，MUST NOT 误判为失败。
+    assert result["ok"] is True
+
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    impl_phase = state["progress"][0]["phases"]["implement"]
+    assert impl_phase["status"] == "done"
+    assert impl_phase["test_tampering_candidates_written"] is True
+    assert impl_phase["test_tampering_candidates_count"] == 1
+
+    # 候选文件 MUST NOT 被误删（状态与文件一致，属于真实部分提交后的合法成功态）。
+    candidates_path = base / "test-tampering-candidates.json"
+    assert candidates_path.is_file()
+
+
 # ============================================================
 # fix record
 # ============================================================
