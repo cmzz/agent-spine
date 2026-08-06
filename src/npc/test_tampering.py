@@ -91,6 +91,12 @@ def _enumerate_changed_files(repo_root: Path, base_ref: str, commit_ref: str) ->
         )
     except FileNotFoundError as exc:
         raise RangeUnreadableError("git 命令不可用") from exc
+    except UnicodeDecodeError as exc:
+        # F1 同类落点（round-3 fix，error-handling）：``text=True`` 下 subprocess
+        # 按 locale 编码严格解码 stdout；变更文件名单中若含非法 UTF-8 字节的路径名，
+        # 未捕获的 UnicodeDecodeError 会绕过既有 ``RangeUnreadableError``
+        # fail-closed 路径直接崩溃。归并进同一条既有 analysis-failed 路径。
+        raise RangeUnreadableError(f"git diff --no-renames --name-status 输出非法 UTF-8：{exc}") from exc
     if result.returncode != 0:
         raise RangeUnreadableError(
             f"git diff --no-renames --name-status 执行失败：{result.stderr.strip()[:300]}"
@@ -109,12 +115,21 @@ def _enumerate_changed_files(repo_root: Path, base_ref: str, commit_ref: str) ->
 
 
 def _git_show(repo_root: Path, ref: str, path: str) -> str:
-    result = subprocess.run(
-        ["git", "show", f"{ref}:{path}"],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        result = subprocess.run(
+            ["git", "show", f"{ref}:{path}"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+        )
+    except UnicodeDecodeError as exc:
+        # F1 同类落点（round-3 fix，error-handling）：候选测试文件的 git 快照若
+        # 含非法 UTF-8 字节（如损坏/二进制内容），``text=True`` 下 subprocess
+        # 严格解码会抛出未捕获的 UnicodeDecodeError，绕过既有
+        # ``RangeUnreadableError`` fail-closed 路径直接崩溃。归并进同一条既有
+        # analysis-failed 路径，与 status="D"/"M" 分支下游的 ``_parse`` 错误
+        # 处理保持一致的结构化拒绝语义。
+        raise RangeUnreadableError(f"git show {ref}:{path} 输出非法 UTF-8：{exc}") from exc
     if result.returncode != 0:
         raise RangeUnreadableError(
             f"git show {ref}:{path} 执行失败：{result.stderr.strip()[:300]}"
@@ -336,10 +351,20 @@ def detect_candidates(repo_root: Path, base_ref: str, commit_ref: str) -> list[d
 
 
 def load_ack_declarations(ack_path: Path) -> list[Any] | None:
-    """读取 ``test_tampering_ack`` 指向的 JSON 文件；不存在/非法 JSON 返回 None（不抛异常）。"""
+    """读取 ``test_tampering_ack`` 指向的 JSON 文件；不存在/非法 JSON/非法 UTF-8 均返回
+    None（不抛异常）。
+
+    F1（round-3 fix，error-handling）：非法 UTF-8 字节此前只被 ``OSError`` 分支
+    捕获，未捕获的 ``UnicodeDecodeError`` 会从本函数逃逸，导致调用方
+    ``_test_tampering_gate``（pipeline.py）在完成覆盖检查前异常退出，而不是
+    走既有的「空声明 → 全部候选未声明 → ``test-tampering-undeclared``」fail-closed
+    路径。非法 UTF-8 与非法 JSON 同属"申报文件内容不可信/不可解析"，因此复用
+    同一条既有路径（返回 None），MUST NOT 用替换字符（``errors="replace"``）
+    静默解码继续，也 MUST NOT 让异常绕过覆盖检查直接崩溃。
+    """
     try:
         text = ack_path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     try:
         data = json.loads(text)

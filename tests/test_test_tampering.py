@@ -622,6 +622,49 @@ def test_3_7c_git_show_failure_on_modified_file_raises(fake_repo: Path, monkeypa
         tt.detect_candidates(fake_repo, base, commit)
 
 
+def test_3_7d_git_show_real_invalid_utf8_blob_raises_range_unreadable(fake_repo: Path):
+    """F1 同类落点真实回归（round-3 fix，error-handling）：不 mock 任何 subprocess
+    调用，真实提交一个非法 UTF-8 字节内容的候选测试文件快照，验证 ``_git_show``
+    在 ``text=True`` 严格解码下抛出的 UnicodeDecodeError 被归并进既有的
+    ``RangeUnreadableError`` fail-closed 路径，而不是从 ``detect_candidates`` 逃逸
+    造成未结构化的进程崩溃。"""
+    base = _commit(fake_repo, {"tests/test_a.py": "def test_a():\n    assert 1\n"}, "base")
+
+    # 直接写入非法 UTF-8 字节（0xff 不是任何合法 UTF-8 序列的起始字节），
+    # 模拟测试文件内容损坏/非文本编码的场景。
+    (fake_repo / "tests/test_a.py").write_bytes(
+        b"def test_a():\n    assert 1\n    x = b'\xff\xfe'\n"
+    )
+    _run(fake_repo, "add", "-A")
+    _run(fake_repo, "commit", "-q", "-m", "corrupt encoding")
+    commit = _head(fake_repo)
+
+    with pytest.raises(tt.RangeUnreadableError):
+        tt.detect_candidates(fake_repo, base, commit)
+
+
+def test_3_7e_diff_name_status_invalid_utf8_output_raises_range_unreadable(fake_repo: Path, monkeypatch):
+    """F1 同类落点（round-3 fix，error-handling）：``_enumerate_changed_files`` 对
+    ``git diff --name-status`` 的 ``text=True`` 解码同样只在 mock 层面验证——非法
+    UTF-8 输出（如文件名包含非法字节）此前会让 UnicodeDecodeError 逃逸。用
+    monkeypatch 模拟 subprocess 解码失败（真实构造非法 UTF-8 文件名依赖 git/文件
+    系统的路径编码模式且跨平台不稳定，故此处对 subprocess.run 调用层面做真实
+    异常注入，验证捕获路径本身，而非 mock 掉 RangeUnreadableError 的产生）。"""
+    base = _commit(fake_repo, {"tests/test_a.py": "def test_a():\n    assert 1\n"}, "base")
+    commit = _commit(fake_repo, {"tests/test_a.py": "def test_a():\n    assert 1\n    assert 2\n"}, "modify")
+
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:4] == ["git", "diff", "--no-renames", "--name-status"]:
+            raise UnicodeDecodeError("utf-8", b"\xff\xfe", 0, 1, "simulated invalid utf-8 output")
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(tt.subprocess, "run", fake_run)
+    with pytest.raises(tt.RangeUnreadableError):
+        tt.detect_candidates(fake_repo, base, commit)
+
+
 # ============================================================
 # 申报 JSON 校验
 # ============================================================
@@ -634,6 +677,18 @@ def test_load_ack_declarations_missing_file(tmp_path: Path):
 def test_load_ack_declarations_invalid_json(tmp_path: Path):
     p = tmp_path / "ack.json"
     p.write_text("not json", encoding="utf-8")
+    assert tt.load_ack_declarations(p) is None
+
+
+def test_load_ack_declarations_invalid_utf8_returns_none(tmp_path: Path):
+    """F1（round-3 fix，error-handling）：ACK 文件含非法 UTF-8 字节时，修复前
+    未捕获的 UnicodeDecodeError 会从本函数逃逸，导致 ``_test_tampering_gate``
+    （pipeline.py）在完成覆盖检查前异常退出，而不是走既有的「空声明 → 全部候选
+    未声明 → test-tampering-undeclared」fail-closed 路径。非法字节与非法 JSON
+    同属"内容不可信/不可解析"，因此复用同一条既有路径：返回 None（而不是抛出
+    未结构化异常，也不是用 errors="replace" 静默解码继续）。"""
+    p = tmp_path / "ack.json"
+    p.write_bytes(b'[{"path": "a"\xff\xfe, "broken": true}]')
     assert tt.load_ack_declarations(p) is None
 
 

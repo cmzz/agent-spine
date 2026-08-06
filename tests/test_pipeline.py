@@ -1469,6 +1469,53 @@ def test_record_implement_tampering_gate_wrong_ack_path_treated_as_undeclared(
     assert len(result["candidates"]) == 1
 
 
+def test_record_implement_tampering_gate_invalid_utf8_ack_treated_as_undeclared(
+    env_setup, make_args, capsys, fake_repo: Path
+):
+    """F1 端到端回归（round-3 fix，error-handling）：ACK 文件路径正确（与
+    expected_ack_path 完全匹配），但文件内容是非法 UTF-8 字节（模拟写入损坏/
+    编辑器截断）。修复前，``load_ack_declarations`` 内未捕获的
+    UnicodeDecodeError 会在覆盖检查与 ``_do_phase_exit`` 之前让 record_implement
+    整体异常退出（未结构化崩溃）；修复后 MUST 与"非法 JSON"同等对待——降级为
+    空声明，候选集合视为完全未覆盖，走既有的 test-tampering-undeclared
+    fail-closed 路径（record 正常返回结构化失败结果，不抛出未捕获异常）。"""
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    p_with_repo = type(env_setup)(**{**env_setup.__dict__, "repo_root": fake_repo})
+
+    _write_test_and_commit(
+        fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n\n\ndef test_b():\n    assert 1\n", "baseline tests"
+    )
+    _pipeline._do_phase_enter(p_with_repo, 1, "implement")
+
+    commit = _write_test_and_commit(
+        fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n", "delete test_b"
+    )
+
+    base = env_setup.run_dir / "001-add-foo"
+    base.mkdir(parents=True, exist_ok=True)
+    summary = base / "implement.summary.md"
+    summary.write_text("# impl summary\n")
+    ack_path = base / "test-tampering-ack.json"
+    # 真实写入非法 UTF-8 字节（0xff 不是任何合法 UTF-8 序列的起始字节），
+    # 不 mock 任何 I/O，直接触发 load_ack_declarations 内部真实的解码路径。
+    ack_path.write_bytes(b'[{"path": "tests/test_a.py"\xff\xfe, "qualified_id": "test_b"}]')
+
+    result_line = (
+        f"RESULT: commit={commit} tasks=1 tests=pass summary={summary} "
+        f"notes=- test_tampering_ack={ack_path}"
+    )
+    result = _pipeline.record_implement(p_with_repo, 1, result_line)
+    assert result["ok"] is False
+    assert result["error"] == "test-tampering-undeclared"
+    assert result["candidates"] == [
+        {"path": "tests/test_a.py", "qualified_id": "test_b", "signals": ["identifier-vanished"]}
+    ]
+
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    assert state["progress"][0]["phases"]["implement"]["status"] == "failed"
+    assert state["progress"][0]["phases"]["implement"]["reason"] == "test-tampering-undeclared"
+
+
 def test_record_implement_tampering_gate_range_unreadable_rejects(
     env_setup, make_args, capsys, fake_repo: Path, monkeypatch
 ):
