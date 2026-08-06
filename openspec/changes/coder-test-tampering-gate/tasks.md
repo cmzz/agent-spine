@@ -62,7 +62,7 @@ $ rg -n "categories_scanned=|regressions_added=" plugins/agent-spine/agents/spin
 - [x] 2.2 新增失败测试：`git rev-parse HEAD` 执行失败（如非 git 仓库，可用 monkeypatch 模拟 subprocess 失败）时，`phase_enter_head` 字段不写入或写入 `None`，`_do_phase_enter` 本身不抛异常、不阻断 phase enter
 - [x] 2.3 新增失败测试（**fix round 1 反转，见 finding F7**——上一轮此处要求"按新一次 HEAD 覆盖"经 review 判定为漏洞：若篡改 commit 已产生且首次 record 因缺申报被拒，重入后基线被重置为已包含篡改的新 HEAD，会让下一次扫描候选为空、绕过硬门）：同名 `implement` phase 被重新进入（超时重派、或因本硬门拒绝装订后的重交）时，若 `phase_enter_head` 已存在非空值，`_do_phase_enter` MUST NOT 用重入时刻的新 `git rev-parse HEAD` 覆盖它——保留原值
 - [x] 2.3a 新增失败测试（**fix round 1 新增，见 finding F7**）：`phase_enter_head` 当前为空（2.2 场景，此前捕获失败降级为 `unverifiable`）时，phase 重入 MUST 允许重新尝试捕获（这是覆盖的唯一合法情形，因为空值不构成"已建立可能被绕过的基线"）
-- [ ] 2.3b 新增失败测试（**fix round 1 新增，见 finding F7**，端到端复现）：`phase_enter_head=H0` 首次捕获；coder 产生篡改 commit `C1`（某测试标识消失）；`record_implement` 检出候选非空但 `test_tampering_ack` 缺失，装订被拒绝，`phase_enter_head` 保持 `H0`；phase 重入后 coder 未修复直接重交 `C1`（或在其上继续产生 `C2`）；再次 `record_implement` 时，检出区间仍为 `H0 → 当前 commit`，此前的候选（`C1` 中消失的测试标识）MUST 仍出现在候选集合中，不因重入而消失
+- [x] 2.3b 新增失败测试（**fix round 1 新增，见 finding F7**，端到端复现）：`phase_enter_head=H0` 首次捕获；coder 产生篡改 commit `C1`（某测试标识消失）；`record_implement` 检出候选非空但 `test_tampering_ack` 缺失，装订被拒绝，`phase_enter_head` 保持 `H0`；phase 重入后 coder 未修复直接重交 `C1`（或在其上继续产生 `C2`）；再次 `record_implement` 时，检出区间仍为 `H0 → 当前 commit`，此前的候选（`C1` 中消失的测试标识）MUST 仍出现在候选集合中，不因重入而消失
 - [x] 2.4 落地 `_do_phase_enter` 对 `phase == "implement"` 的 `phase_enter_head` 捕获逻辑（仅在字段不存在或为空时写入），确认不与 `change-wall-clock-budget` 已落地的 `attempt`/`prior_attempts_duration_ms` 字段写入产生冲突（同一段 `mutate()` 内追加，非互斥覆盖）
 - [x] 2.5 运行 2.1-2.3（含 2.3a/2.3b）新增测试全量确认通过
 

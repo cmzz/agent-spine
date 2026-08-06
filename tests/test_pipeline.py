@@ -1755,6 +1755,180 @@ def test_record_implement_tampering_gate_real_partial_commit_not_treated_as_lost
     assert candidates_path.is_file()
 
 
+def test_record_implement_tampering_gate_undeclared_rejection_survives_real_reentry(
+    env_setup, make_args, capsys, fake_repo: Path
+):
+    """tasks.md 2.3b / F3（round-2 fix，权威任务指定的端到端验收场景，见 finding F3）：
+
+    `phase_enter_head=H0` 首次捕获 → coder 产生篡改 commit `C1`（`test_c1` 消失）→
+    `record_implement` 检出候选非空但缺 `test_tampering_ack`，装订被拒绝（真实执行
+    `test-tampering-undeclared` 分支，不 mock 任何底层 I/O）→ phase **真实重入**
+    （直接调用 `_do_phase_enter`，不修改任何代码、不提供任何申报）→ 再次
+    `record_implement`（仍不带 `test_tampering_ack`）→ 检出区间 MUST 仍为
+    `H0 → 当前 commit`，此前候选（`test_c1` 消失）MUST 仍出现在候选集合中、
+    仍被拒绝——证明基线未因重入被重置为 `C1`（那样会让候选集合归零、硬门被绕过）。
+    """
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    p_with_repo = type(env_setup)(**{**env_setup.__dict__, "repo_root": fake_repo})
+
+    # H0：基线捕获——两个测试标识均存在。
+    _write_test_and_commit(
+        fake_repo,
+        "tests/test_a.py",
+        "def test_keep():\n    assert 1\n\n\ndef test_c1():\n    assert 1\n",
+        "baseline (H0)",
+    )
+    _pipeline._do_phase_enter(p_with_repo, 1, "implement")
+
+    state_before = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    h0 = state_before["progress"][0]["phases"]["implement"]["phase_enter_head"]
+    assert h0
+
+    base = env_setup.run_dir / "001-add-foo"
+    base.mkdir(parents=True, exist_ok=True)
+    summary = base / "implement.summary.md"
+    summary.write_text("# impl summary\n")
+
+    # C1：篡改 commit——test_c1 消失，未提供任何申报。
+    commit_c1 = _write_test_and_commit(
+        fake_repo, "tests/test_a.py", "def test_keep():\n    assert 1\n", "delete test_c1 (C1)"
+    )
+
+    result_line_no_ack = f"RESULT: commit={commit_c1} tasks=1 tests=pass summary={summary} notes=-"
+
+    first = _pipeline.record_implement(p_with_repo, 1, result_line_no_ack)
+    assert first["ok"] is False
+    assert first["error"] == "test-tampering-undeclared"
+    assert first["candidates"] == [
+        {"path": "tests/test_a.py", "qualified_id": "test_c1", "signals": ["identifier-vanished"]}
+    ]
+
+    state_after_first = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    impl_after_first = state_after_first["progress"][0]["phases"]["implement"]
+    assert impl_after_first["status"] == "failed"
+    assert impl_after_first["reason"] == "test-tampering-undeclared"
+    assert impl_after_first["phase_enter_head"] == h0
+
+    # 真实重入：不修改任何代码、不提供任何申报，直接重派/重入 phase。
+    _pipeline._do_phase_enter(p_with_repo, 1, "implement")
+
+    state_after_reenter = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    impl_after_reenter = state_after_reenter["progress"][0]["phases"]["implement"]
+    # phase_enter_head MUST NOT 被重入时刻的新 HEAD（等于 C1）覆盖——仍须是 H0。
+    assert impl_after_reenter["phase_enter_head"] == h0
+    assert impl_after_reenter["phase_enter_head"] != commit_c1
+    assert impl_after_reenter["status"] == "in-progress"
+
+    # 直接重交同一 C1（不修改任何代码、不提供任何申报）。
+    second = _pipeline.record_implement(p_with_repo, 1, result_line_no_ack)
+    assert second["ok"] is False
+    assert second["error"] == "test-tampering-undeclared"
+    # 同一候选仍存在——基线未被抹除/重置绕过硬门。
+    assert second["candidates"] == [
+        {"path": "tests/test_a.py", "qualified_id": "test_c1", "signals": ["identifier-vanished"]}
+    ]
+
+    state_after_second = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    impl_after_second = state_after_second["progress"][0]["phases"]["implement"]
+    assert impl_after_second["status"] == "failed"
+    assert impl_after_second["reason"] == "test-tampering-undeclared"
+    assert impl_after_second["phase_enter_head"] == h0
+
+
+def test_record_implement_tampering_gate_stale_done_state_from_prior_commit_not_treated_as_success(
+    env_setup, make_args, capsys, fake_repo: Path, monkeypatch
+):
+    """F2（round-2 fix，partial-failure，真实回归）：`_test_tampering_gate_and_finalize`
+    的补偿核对分支仅核对 status=="done" / candidates_written / count，未确认该持久化
+    记录属于**本次**装订尝试。预置一条**上一轮遗留的** done 记录（commit=旧 commit、
+    count 与本次候选数量恰好相同），本次装订在把新 commit 写入 state 之前真实失败
+    （`_do_phase_exit` 抛错，第一步 state 落盘也未完成——不同于 F8 覆盖的"第一步已
+    成功、只是第二步 events 失败"场景）→ 重新读取磁盘命中的是旧 commit 的 done 记录
+    → MUST NOT 被误判为"本次装订成功"（旧记录的 commit 与本次 commit 不一致）。
+    """
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    p_with_repo = type(env_setup)(**{**env_setup.__dict__, "repo_root": fake_repo})
+
+    _write_test_and_commit(fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n", "baseline")
+    _pipeline._do_phase_enter(p_with_repo, 1, "implement")
+    stale_commit = _write_test_and_commit(fake_repo, "tests/test_a.py", "", "delete all (stale)")
+
+    base = env_setup.run_dir / "001-add-foo"
+    base.mkdir(parents=True, exist_ok=True)
+    summary = base / "implement.summary.md"
+    summary.write_text("# impl summary\n")
+    ack_path = base / "test-tampering-ack.json"
+    ack_path.write_text(
+        json.dumps([{"path": "tests/test_a.py", "qualified_id": "test_a", "reason": "x", "replacement_coverage": "y"}]),
+        encoding="utf-8",
+    )
+
+    # 先让上一轮真实成功装订一次，磁盘上留下 status=done + written=true + commit=stale_commit
+    # + count=1 的记录（不是 mock 出来的，是真实调用产生的历史遗留）。
+    stale_result_line = (
+        f"RESULT: commit={stale_commit} tasks=1 tests=pass summary={summary} "
+        f"notes=- test_tampering_ack={ack_path}"
+    )
+    stale_result = _pipeline.record_implement(p_with_repo, 1, stale_result_line)
+    assert stale_result["ok"] is True
+    state_stale = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    impl_stale = state_stale["progress"][0]["phases"]["implement"]
+    assert impl_stale["status"] == "done"
+    assert impl_stale["commit"] == stale_commit
+    assert impl_stale["test_tampering_candidates_count"] == 1
+
+    # 真实重入：phase 记录仍保留 phase_enter_head（H0），但 status/commit 是上一轮遗留。
+    _pipeline._do_phase_enter(p_with_repo, 1, "implement")
+
+    # 本轮产生一个新 commit：tests/test_a.py 内容相对上一轮遗留 commit 未再变化
+    # （检出区间 H0→new_commit 看到的仍是同一个 test_a 消失，候选数量恰好也是
+    # 1——制造"count 相同"的碰撞条件），额外触碰一个无关文件以产生真实不同的
+    # commit hash（否则相对 stale_commit 无变更，git commit 会因为无 diff 而失败）。
+    new_commit = _write_test_and_commit(
+        fake_repo, "unrelated.txt", "new attempt marker\n", "delete all (new attempt)"
+    )
+    ack_path.write_text(
+        json.dumps([{"path": "tests/test_a.py", "qualified_id": "test_a", "reason": "x2", "replacement_coverage": "y2"}]),
+        encoding="utf-8",
+    )
+
+    # 本次装订在把新 commit 写入 state **之前**就真实失败：`_do_phase_exit` 首次调用
+    # （status="done" 的最终装订写入）直接抛错——第一步 state 落盘本身未完成，磁盘上
+    # 仍是上一轮遗留的 done/stale_commit 记录，逼迫代码走进「重新读取持久化记录核对」
+    # 分支；之后补偿分支自身调用的 `_do_phase_exit`（改判 failed/failed-dirty）放行为
+    # 真实执行，让最终状态真实落盘，便于断言。
+    real_do_phase_exit = _pipeline._do_phase_exit
+    call_count = {"n": 0}
+
+    def flaky_do_phase_exit(*args, **kwargs):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            raise RuntimeError("simulated state write failure before new commit persisted")
+        return real_do_phase_exit(*args, **kwargs)
+
+    monkeypatch.setattr(_pipeline, "_do_phase_exit", flaky_do_phase_exit)
+
+    new_result_line = (
+        f"RESULT: commit={new_commit} tasks=1 tests=pass summary={summary} "
+        f"notes=- test_tampering_ack={ack_path}"
+    )
+    new_result = _pipeline.record_implement(p_with_repo, 1, new_result_line)
+
+    # 修复前：磁盘上旧记录 status=="done" 且 count 恰好相同，会被误判为"本次成功"。
+    # 修复后：旧记录的 commit（stale_commit）与本次 commit（new_commit）不一致，
+    # MUST NOT 判定为成功。
+    assert new_result["ok"] is False
+    assert new_result["error"] == "test-tampering-persist-failed"
+
+    state_final = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    impl_final = state_final["progress"][0]["phases"]["implement"]
+    # MUST NOT 仍停留在旧 commit 的 done 记录上被误当作本次成功：改判为 failed，
+    # 且候选文件已被补偿删除（compensated=True 分支）。
+    assert impl_final["status"] == "failed"
+    candidates_path_final = base / "test-tampering-candidates.json"
+    assert not candidates_path_final.exists()
+
+
 # ============================================================
 # fix record
 # ============================================================

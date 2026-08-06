@@ -2046,10 +2046,22 @@ def _test_tampering_gate_and_finalize(
         # `test_tampering_candidates_written=true` 却无对应文件的不一致。修复：先重新
         # 读取持久化状态核对，仅当确认**未**成功持久化时才执行补偿删除+改判失败。
         persisted = _read_persisted_test_tampering_phase(p, seq, phase)
+        # F2（round-2 fix，partial-failure）：仅核对 status/written/count 不足以确认
+        # 这条持久化记录属于**本次**装订尝试——record_implement/record_fix 可能在旧
+        # attempt 已 done 的情况下被重复调用（如主 session 误重放/重试）；若新一轮
+        # 候选文件先被覆盖写入（第一步 I/O 成功），而本次 `_do_phase_exit` 在把新
+        # commit 写入 state 之前就抛出异常，此处重新读取会命中的其实是磁盘上**旧**
+        # commit 遗留的 done/count 记录——旧 count 恰好与本次 merged 长度相同时就会
+        # 被误判为"本次已成功"，而磁盘 phase.commit 实际仍指向旧 commit，向调用方
+        # 谎报新 commit 装订成功，污染后续 fix 基线。修复：额外核对持久化记录的
+        # ``commit`` 字段等于本次装订的 ``commit`` 变量——done_extra 在两处调用点
+        # 均显式写入 "commit": commit，只有这个字段匹配，才能确认磁盘记录确实来自
+        # 本次尝试而非上一轮遗留。
         if (
             persisted.get("status") == "done"
             and persisted.get("test_tampering_candidates_written") is True
             and persisted.get("test_tampering_candidates_count") == len(merged)
+            and persisted.get("commit") == commit
         ):
             # 第一步（state.json 落盘）其实已经成功；异常来自其后的 events/telemetry
             # 副作用。候选文件与状态已经一致，MUST NOT 删除文件或改判失败——否则会把
