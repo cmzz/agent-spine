@@ -1,6 +1,6 @@
 {
   "name": "agent-spine",
-  "version": "1.10.0",
+  "version": "1.12.0",
   "description": "Native Kimi Code carrier for the agent-spine run, spec, and analysis workflows.",
   "author": {
     "name": "alpha"
@@ -16,7 +16,16 @@
   },
   "skills": "./skills/",
   "hooks": [
-    { "event": "SessionStart", "command": "bash \"$KIMI_PLUGIN_ROOT/hooks/index-session.sh\" --runtime-host kimi", "timeout": 10 },
-    { "event": "SubagentStop", "matcher": "coder", "command": "bash \"$KIMI_PLUGIN_ROOT/hooks/verify-subagent-result.sh\"", "timeout": 15 }
+    {
+      "event": "SessionStart",
+      "command": "bash \"$KIMI_PLUGIN_ROOT/hooks/index-session.sh\" --runtime-host kimi",
+      "timeout": 10
+    },
+    {
+      "event": "SubagentStop",
+      "matcher": "coder",
+      "command": "bash \"$KIMI_PLUGIN_ROOT/hooks/verify-subagent-result.sh\"",
+      "timeout": 15
+    }
   ]
 }
