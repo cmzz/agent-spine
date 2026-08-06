@@ -561,6 +561,14 @@ def _top_n_dict(d: dict, n: int) -> list[tuple[str, int]]:
 #
 # has_data_source=True：该笼子的 telemetry event 已接线，可区分 0 触发 vs 未接线
 # has_data_source=False：相关 event 尚未 emit，归入 no_data 而不是 untriggered
+#
+# observation_mismatch=True：该笼子的过滤条件（单字段 trigger/filter）已知无法精确挂载真实触发面
+# （例如需要 phase.exit/review.round 上的多值析取或字段合取才能精确计数，属机制扩展，已裁决推后）。
+# 这类笼子即使按当前过滤条件算出计数，该数值也是"已知错误的低估值"而非"真实计数为 0/N"——
+# 继续输出会被误读为真实触发次数。因此 cage_stats 对这类笼子完全跳过过滤计数，直接归入
+# no_data（与"事件未接线"复用同一"计数不可信，不应作为真实数值读取"语义），不落入 untriggered，
+# 也就不会成为 deletion_candidates。retained/retained_reason 字段保留，用于 CLI `retained` 输出
+# 向读者说明"为何该笼子无可信数值"。
 
 _CAGE_DEFS: list[dict] = [
     # auto_decide.decision 系列（已接线）
@@ -569,23 +577,28 @@ _CAGE_DEFS: list[dict] = [
     {"name": "agent-timeout-exhausted","kind": "auto_decide.decision", "trigger": "agent-timeout-exhausted", "has_data": True},
     # B 类（观测面错配）：真实失败大量发生在 auto_decide.decision 未覆盖到的 phase.exit/review.round 面上
     # （如 archive-failed 真实约 43 次触发只报 2），精确映射需要"一字段多值析取"或"两字段合取"，
-    # 属机制扩展，change cages-observation-surface-fix 已裁决推后；retained 标注防止零/低计数被误判可删。
+    # 属机制扩展，change cages-observation-surface-fix 已裁决推后。observation_mismatch=True 使其
+    # 计数归 no_data（数据未知），而不是继续输出已知错误的数值。
     {"name": "codex-failed",          "kind": "auto_decide.decision", "trigger": "codex-failed",             "has_data": True,
+     "observation_mismatch": True,
      "retained": True,
-     "retained_reason": "观测面错配：真实观测面是 review.round，auto_decide.decision 只数到编排层无条件转发的一部分；精确映射需扩展 cage_stats 过滤能力，已推后（change cages-observation-surface-fix）"},
+     "retained_reason": "观测面错配：真实观测面是 review.round，auto_decide.decision 只数到编排层无条件转发的一部分；精确映射需扩展 cage_stats 过滤能力，已推后（change cages-observation-surface-fix）；计数已知不可信，归 no_data"},
     {"name": "implementer-failed",    "kind": "auto_decide.decision", "trigger": "implementer-failed",       "has_data": True,
+     "observation_mismatch": True,
      "retained": True,
-     "retained_reason": "观测面错配：result-line-missing/result-missing-keys 需同时约束 phase 字段才能与 fixer-failed 区分，当前单字段过滤无法精确挂载；已推后（change cages-observation-surface-fix）"},
+     "retained_reason": "观测面错配：result-line-missing/result-missing-keys 需同时约束 phase 字段才能与 fixer-failed 区分，当前单字段过滤无法精确挂载；已推后（change cages-observation-surface-fix）；计数已知不可信，归 no_data"},
     {"name": "fixer-failed",          "kind": "auto_decide.decision", "trigger": "fixer-failed",             "has_data": True,
+     "observation_mismatch": True,
      "retained": True,
-     "retained_reason": "观测面错配：与 implementer-failed 同理，需 phase 字段合取才能精确区分；已推后（change cages-observation-surface-fix）"},
+     "retained_reason": "观测面错配：与 implementer-failed 同理，需 phase 字段合取才能精确区分；已推后（change cages-observation-surface-fix）；计数已知不可信，归 no_data"},
     {"name": "summary-missing",       "kind": "phase.exit", "trigger": None,
      "filter_field": "outcome_reason", "filter_value": "summary-missing",     "has_data": True},
     {"name": "commit-not-found",      "kind": "phase.exit", "trigger": None,
      "filter_field": "outcome_reason", "filter_value": "commit-not-found",    "has_data": True},
     {"name": "archive-failed",        "kind": "auto_decide.decision", "trigger": "archive-failed",           "has_data": True,
+     "observation_mismatch": True,
      "retained": True,
-     "retained_reason": "观测面错配：真实失败 reason 集合约 10 种，auto_decide.decision 只数到编排层无条件转发的一部分（真实约 43 次触发只报 2）；精确映射需扩展 cage_stats 过滤能力，已推后（change cages-observation-surface-fix）"},
+     "retained_reason": "观测面错配：真实失败 reason 集合约 10 种，auto_decide.decision 只数到编排层无条件转发的一部分（真实约 43 次触发只报 2）；精确映射需扩展 cage_stats 过滤能力，已推后（change cages-observation-surface-fix）；计数已知不可信，归 no_data"},
     # 累计墙钟预算相关笼子（change change-wall-clock-budget，design D6/D13）
     {"name": "budget-exhausted",              "kind": "auto_decide.decision", "trigger": "budget-exhausted",       "has_data": True},
     {"name": "wall-clock-budget-exceeded",    "kind": "phase.budget_exceeded", "trigger": None,                    "has_data": True},
@@ -628,8 +641,10 @@ def cage_stats(
         }
 
     ``untriggered`` 与 ``no_data`` 互斥：
-    - ``no_data``：该笼子的事件种类在整个事件流中从未出现（无论时间窗口）
-    - ``untriggered``：事件种类存在，但该笼子在观察窗口内计数为 0
+    - ``no_data``：该笼子的事件种类在整个事件流中从未出现（无论时间窗口），
+      或该笼子标注 ``observation_mismatch=True``（过滤条件已知无法精确挂载真实触发面，
+      计数不可信，视同"数据未知"，不参与真实计数）
+    - ``untriggered``：事件种类存在，过滤条件可信，但该笼子在观察窗口内计数为 0
     """
     # 收集所有事件（先确定 no_data 判断用的全量 kind 集合，再按时间窗口过滤统计）
     all_events: list[dict] = list(events)
@@ -661,6 +676,14 @@ def cage_stats(
         has_data = cage["has_data"]
         filter_field: str | None = cage.get("filter_field")
         filter_value: str | None = cage.get("filter_value")
+
+        if cage.get("observation_mismatch"):
+            # 已知观测面错配：当前过滤条件无法精确挂载真实触发，任何按此条件算出的计数
+            # 都是"已知错误的低估值"，而不是可信的 0/N。直接归 no_data（数据未知），
+            # 不落入 untriggered、不参与 deletion_candidates 判定。
+            cage_counts[name] = 0
+            no_data.append(name)
+            continue
 
         if not has_data:
             # 该笼子事件未接线，直接归 no_data
@@ -871,8 +894,9 @@ def cli_cages(args: argparse.Namespace) -> None:
     """``npc telemetry cages [--since DUR] [--min-runs N]``。
 
     统计各硬轨（cage）跨 run 触发次数，输出单行 JSON。
-    ``untriggered`` 列出有数据源但 0 次触发的笼子（删除候选信号）。
-    ``no_data`` 列出事件从未 emit 的笼子（尚未接线，不可误判为可删）。
+    ``untriggered`` 列出有数据源且过滤条件可信、0 次触发的笼子（删除候选信号）。
+    ``no_data`` 列出计数不可信的笼子（事件从未 emit 尚未接线，或过滤条件已知观测面
+    错配 ``observation_mismatch``），二者都不可误判为可删；``retained`` 中可查具体理由。
     """
     try:
         since_dt = _parse_since(args.since)

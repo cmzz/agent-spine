@@ -44,8 +44,27 @@
 
 #### Scenario: 已知需要机制扩展才能精确映射的笼子不因零计数进入删除候选
 
-- **WHEN** 同一观察窗口内 `runs_observed >= min_runs_threshold`，且 `codex-failed`/`archive-failed`/`implementer-failed`/`fixer-failed` 在其当前 `auto_decide.decision` 观测面上的计数均为 0
-- **THEN** 它们仍标注 `retained`，出现在输出的 `untriggered` 与 `retained` 列表中，且 MUST NOT 出现在 `deletion_candidates` 中，直到后续 change 完成精确映射并显式移除该标注
+- **WHEN** 同一观察窗口内 `runs_observed >= min_runs_threshold`，且 `codex-failed`/`archive-failed`/`implementer-failed`/`fixer-failed` 在其当前 `auto_decide.decision` 观测面上按现有过滤条件算出的计数为 0 或任意非零值
+- **THEN** 它们标注 `retained`，出现在输出的 `retained` 列表中，且 MUST NOT 出现在 `deletion_candidates` 中，直到后续 change 完成精确映射并显式移除该标注
+
+### Requirement: 观测面已知错配的笼子不得输出已知错误的计数
+
+`codex-failed` / `archive-failed` / `implementer-failed` / `fixer-failed` 四根笼子的当前观测面（`auto_decide.decision` + `trigger`）只能捕获真实触发的一部分（`archive-failed` 真实约 43 次触发，该观测面仅能计到 2 次），按该观测面算出的任何数值——无论是 0 还是非零——都是**已知错误的低估值**，不是可信的真实触发次数。`npc telemetry cages` 的输出 SHALL NOT 让这四根笼子在 `cages` 字段中呈现一个会被误读为真实触发次数的数值，也 SHALL NOT 将它们归入 `untriggered`（`untriggered` 语义上代表"过滤条件可信、真实计数为 0"）。
+
+该处理 SHALL 与既有 `no_data`（事件从未接线，计数不可信）概念同构：这四根笼子 SHALL 归入 `no_data` 列表，`cages` 字段中对应的占位数值 SHALL 为 `0`（与既有 `no_data` 笼子的占位惯例一致，读者需结合 `no_data` 成员关系判断该值不可信，而非独立读作真实计数），且 MUST 保留 `retained_reason`（或等价的可查理由字段）说明为何该笼子无可信数值。这四根笼子 MUST 仍不进入 `deletion_candidates`（沿用上一 Requirement 的排除）。
+
+本 Requirement MUST NOT 通过实现 `phase.exit`/`review.round` 观测面所需的多值析取或字段合取过滤来精确挂载真实触发次数——那属于机制扩展，已裁决推后，超出本 change 范围。
+
+#### Scenario: 观测面错配笼子归入 no_data 而非 untriggered
+
+- **WHEN** 事件流中 `auto_decide.decision` 这一 `kind` 本身出现过（其它 trigger 如 `stale` 已触发），但 `codex-failed`/`archive-failed`/`implementer-failed`/`fixer-failed` 各自对应的 `trigger` 值在该观测面上从未出现或出现次数已知低估
+- **THEN** `npc telemetry cages` 的输出中，这四根笼子 MUST 出现在 `no_data` 列表中，MUST NOT 出现在 `untriggered` 列表中
+- **AND** `cages` 字段中对应四个键的值 MUST 为 `0`
+
+#### Scenario: 即使观测面上真实存在 trigger 事件，仍不得输出该已知低估计数
+
+- **WHEN** 事件流中确实存在若干条 `auto_decide.decision` + `trigger=<b-class-name>` 事件（即按旧的单字段过滤条件会算出一个非零计数）
+- **THEN** `npc telemetry cages` 仍 MUST NOT 在 `cages` 字段中输出该按已知错配过滤条件算出的非零计数；该笼子仍 MUST 归入 `no_data`，`cages` 字段值仍为 `0`
 
 #### Scenario: 有真实动态调用路径的笼子按真实计数正常判定，不享受本 Requirement 排除
 

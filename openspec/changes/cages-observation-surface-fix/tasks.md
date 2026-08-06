@@ -84,3 +84,11 @@ grep -n "max-rounds\|deletion_candidates\|retained" tests/test_telemetry_cages.p
 - [x] 5.2 用**同一个 `--since 90d` 窗口**，在同一份事件流上统计满足 `kind == "phase.exit"` 且 `outcome_reason == "summary-missing"`（或 `"commit-not-found"`）的事件条数（记为右边，例如用 `npc telemetry agg --by phase --since 90d` 输出中对应 reason 字段核对，或直接对原始事件流过滤计数）；断言左边 **==** 右边（精确相等，非"附近"/"量级相符"）。pattern-interrogation 实测的 18/4 只作背景说明，不作为断言目标写入报告
 - [x] 5.3 确认：**若** 5.1/5.2 得到的计数 > 0，**则** `npc telemetry cages` 输出的 `deletion_candidates` 中 **不含** `summary-missing`/`commit-not-found`；**若** 该计数为 0，则该笼子出现在 `deletion_candidates` 中是**正确行为**（可信的零触发证据），MUST NOT 视为回归或缺陷
 - [x] 5.4 确认 `deletion_candidates` 中 **不含** `codex-failed`/`archive-failed`/`implementer-failed`/`fixer-failed`，且这 4 者均出现在输出的 `retained` 列表中（这是显式、无条件的 `retained` 标注，与 5.3 针对 `summary-missing`/`commit-not-found` 的计数驱动判定性质不同）；`stale`/`max-rounds`/`agent-timeout-exhausted` 均不在本 change 的 `retained` 标注范围内，三者是否出现在 `deletion_candidates` 由其真实计数决定，不作强制断言
+
+## 6. Fix Round 1（F3：retained 只防误删，未防误读已知错误计数）
+
+- [x] 6.1 为 B 类四根笼子（`codex-failed`/`archive-failed`/`implementer-failed`/`fixer-failed`）的 `_CAGE_DEFS` 条目新增 `observation_mismatch: True` 标注；`cage_stats()` 对标注该字段的笼子完全跳过按当前（已知错配）过滤条件的计数，直接归入 `no_data`（`cages` 字段占位值为 `0`），不再落入 `untriggered`——纠正 F3 指出的"retained 只防止被误删，未防止被误读为真实低计数"问题
+- [x] 6.2 更正原 3.3 中"这四根笼子出现在 `untriggered`"的表述/断言：`tests/test_telemetry_cages.py::test_b_class_cages_retained_excluded_from_deletion_candidates` 已改为断言这四根出现在 `no_data`、不出现在 `untriggered`，`cages[name] == 0`
+- [x] 6.3 新增回归 `test_b_class_cages_no_data_even_when_trigger_events_present`：构造真实存在 `auto_decide.decision + trigger=<b-class>` 事件（按旧过滤条件会算出非零计数）的场景，断言 `cages` 字段仍为 `0` 且笼子仍归 `no_data`，证明"即使能算出一个非零数，也不得输出"
+- [x] 6.4 同步更新 `specs/cage-retention-policy/spec.md`：新增 Requirement「观测面已知错配的笼子不得输出已知错误的计数」+ 两条 Scenario，明确 MUST NOT 选择"实现 phase.exit/review.round 多值析取或字段合取过滤"这条路（范围外，机制扩展仍推后），仅收窄到"归 no_data、不得误读"
+- [x] 6.5 `uv run pytest tests/test_telemetry_cages.py -v` 全绿

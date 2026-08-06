@@ -886,7 +886,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_tel_cages = sub_tel.add_parser(
         "cages",
-        help="统计各硬轨跨 run 触发次数；untriggered=0 触发（删除候选），no_data=事件未接线",
+        help="统计各硬轨跨 run 触发次数；untriggered=0 触发（删除候选），no_data=计数不可信（未接线或观测面错配）",
     )
     p_tel_cages.add_argument(
         "--since", default=None,

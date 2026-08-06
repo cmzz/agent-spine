@@ -621,10 +621,14 @@ def test_summary_missing_mixed_old_and_new_surface_only_counts_new(
 def test_b_class_cages_retained_excluded_from_deletion_candidates(
     isolate_telemetry: Path, capsys
 ):
-    """codex-failed/archive-failed/implementer-failed/fixer-failed 在计数为 0 时
-    仍标注 retained，出现在 untriggered 与 retained 列表，但不出现在 deletion_candidates 中。
+    """codex-failed/archive-failed/implementer-failed/fixer-failed 标注
+    ``observation_mismatch``：即使 auto_decide.decision 事件种类本身出现在事件流中，
+    这四个笼子的计数也已知不可信（观测面错配，真实触发大量发生在未覆盖的 phase.exit/
+    review.round 面上），因此归 no_data（数据未知）而不是 untriggered（真实 0 触发），
+    也标注 retained，且不出现在 deletion_candidates 中。
 
-    stale/max-rounds MUST NOT 纳入此断言（它们不加 retained 标注，按真实计数正常参与判定）。
+    stale/max-rounds MUST NOT 纳入此断言（它们不加 retained/observation_mismatch 标注，
+    按真实计数正常参与判定）。
     """
     b_class = {"codex-failed", "archive-failed", "implementer-failed", "fixer-failed"}
 
@@ -641,10 +645,19 @@ def test_b_class_cages_retained_excluded_from_deletion_candidates(
     result = json.loads(out)
 
     for name in b_class:
-        assert name in result["untriggered"], f"{name} 计数为 0 应出现在 untriggered"
+        assert name in result["no_data"], (
+            f"{name} 观测面错配，计数不可信，应归 no_data（数据未知）而非 untriggered"
+        )
+        assert name not in result["untriggered"], (
+            f"{name} 观测面错配，MUST NOT 出现在 untriggered（那意味着'真实计数为 0'）"
+        )
+        assert result["cages"][name] == 0, (
+            f"{name} 无可信数值，cages 字段中的占位值必须为 0（与 no_data 惯例一致），"
+            "不得输出按已知错配过滤条件算出的非零/低估计数"
+        )
         assert name in result["retained"], f"{name} 应标注 retained"
         assert name not in result["deletion_candidates"], (
-            f"{name} 已标注 retained，即使计数为 0 也 MUST NOT 出现在 deletion_candidates"
+            f"{name} 已标注 retained，MUST NOT 出现在 deletion_candidates"
         )
 
     # stale 真实触发，天然不落入 deletion_candidates；max-rounds 未加 retained，
@@ -653,3 +666,45 @@ def test_b_class_cages_retained_excluded_from_deletion_candidates(
     assert "max-rounds" in result["deletion_candidates"]
     assert "stale" not in result["retained"]
     assert "max-rounds" not in result["retained"]
+
+
+def test_b_class_cages_no_data_even_when_trigger_events_present(
+    isolate_telemetry: Path, capsys
+):
+    """B 类笼子已知观测面错配：即使 auto_decide.decision + trigger=<b-class> 事件真实存在
+    （即按旧过滤条件会算出非零计数），该数值仍是已知错误的低估值，MUST 仍归 no_data，
+    MUST NOT 以任何非零/零数值出现在 cages 输出中被误读为真实触发次数。
+
+    回归测试：F3 修复前，本场景会让 codex-failed/archive-failed 等在 cages 字段中报出
+    一个"看似真实"但已知远低于实际触发次数的数字（如 archive-failed 报 2、真实约 43）。
+    """
+    b_class = {"codex-failed", "archive-failed", "implementer-failed", "fixer-failed"}
+
+    # 每个 B 类笼子写入若干条 auto_decide.decision + trigger=<name> 事件
+    # （模拟旧过滤条件下会被计入的"部分观测"事件）
+    for name in b_class:
+        for i in range(3):
+            _telemetry.emit_event(
+                _make_auto_decide_event(name, f"run-{name}-{i}", _recent_ts(i))
+            )
+    # 补足 runs_observed 阈值
+    for i in range(6):
+        _telemetry.emit_event(
+            _make_auto_decide_event("stale", f"run-extra-{i}", _recent_ts(i))
+        )
+
+    ns = argparse.Namespace(since=None, min_runs=None)
+    _telemetry.cli_cages(ns)
+
+    out = capsys.readouterr().out.strip()
+    result = json.loads(out)
+
+    for name in b_class:
+        assert name in result["no_data"], (
+            f"{name} 即使存在 trigger 事件，观测面仍错配，计数不可信，须归 no_data"
+        )
+        assert result["cages"][name] == 0, (
+            f"{name} MUST NOT 输出按已知错配过滤条件算出的非零计数（此处真实按旧逻辑会算出 3）"
+        )
+        assert name not in result["untriggered"]
+        assert name not in result["deletion_candidates"]
