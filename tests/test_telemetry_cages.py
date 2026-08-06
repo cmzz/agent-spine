@@ -526,3 +526,130 @@ def test_budget_cages_zero_triggered_when_no_events(isolate_telemetry: Path):
     # wall-clock-budget-exceeded / budget-settlement-check-failed 事件种类从未出现 → no_data
     assert "wall-clock-budget-exceeded" in stats["no_data"]
     assert "budget-settlement-check-failed" in stats["no_data"]
+
+
+# ============================================================
+# change cages-observation-surface-fix：summary-missing / commit-not-found
+# 重映射到 phase.exit + outcome_reason（task 3.2）
+# ============================================================
+
+
+def test_summary_missing_and_commit_not_found_counted_from_phase_exit(
+    isolate_telemetry: Path,
+):
+    """summary-missing / commit-not-found 计数来自新挂载的 phase.exit 观测面。
+
+    回归测试：本 change 前二者挂在 auto_decide.decision + trigger 上，跨 409 run
+    真实触发（18 次 / 4 次）却报 0；本 change 后必须能从 phase.exit +
+    outcome_reason 精确计数。
+    """
+    _telemetry.emit_event(
+        _make_phase_exit_event("summary-missing", "run-A", _recent_ts(1), phase="implement")
+    )
+    _telemetry.emit_event(
+        _make_phase_exit_event("summary-missing", "run-B", _recent_ts(1), phase="fix-r1")
+    )
+    _telemetry.emit_event(
+        _make_phase_exit_event("commit-not-found", "run-C", _recent_ts(1), phase="implement")
+    )
+
+    all_evts = list(_telemetry.iter_events())
+    stats = _telemetry.cage_stats(all_evts, since_dt=None)
+
+    assert stats["cages"]["summary-missing"] == 2
+    assert stats["cages"]["commit-not-found"] == 1
+    assert "summary-missing" not in stats["no_data"]
+    assert "commit-not-found" not in stats["no_data"]
+    assert "summary-missing" not in stats["untriggered"]
+    assert "commit-not-found" not in stats["untriggered"]
+
+
+def test_summary_missing_and_commit_not_found_ignore_old_auto_decide_events(
+    isolate_telemetry: Path,
+):
+    """旧观测面（auto_decide.decision + trigger）上的历史事件不再贡献计数（D-3 整条替换）。
+
+    事件流里只存在旧观测面上的 summary-missing / commit-not-found 事件，
+    没有任何 phase.exit 事件 → 新观测面上的 kind 从未出现 → 归 no_data，
+    计数必须为 0（不因旧观测面上存在同名 trigger 事件而被误计）。
+    """
+    _telemetry.emit_event(
+        _make_auto_decide_event("summary-missing", "run-old-A", _recent_ts(1))
+    )
+    _telemetry.emit_event(
+        _make_auto_decide_event("commit-not-found", "run-old-B", _recent_ts(1))
+    )
+
+    all_evts = list(_telemetry.iter_events())
+    stats = _telemetry.cage_stats(all_evts, since_dt=None)
+
+    assert stats["cages"]["summary-missing"] == 0
+    assert stats["cages"]["commit-not-found"] == 0
+    # kind="phase.exit" 从未出现在事件流里 → no_data（不是 untriggered）
+    assert "summary-missing" in stats["no_data"]
+    assert "commit-not-found" in stats["no_data"]
+
+
+def test_summary_missing_mixed_old_and_new_surface_only_counts_new(
+    isolate_telemetry: Path,
+):
+    """新旧观测面事件同时存在时，只有新观测面（phase.exit）上的事件计入计数。"""
+    # 旧观测面：3 条（不应计入）
+    for i in range(3):
+        _telemetry.emit_event(
+            _make_auto_decide_event("summary-missing", f"run-old-{i}", _recent_ts(1))
+        )
+    # 新观测面：2 条（应计入）
+    for i in range(2):
+        _telemetry.emit_event(
+            _make_phase_exit_event("summary-missing", f"run-new-{i}", _recent_ts(1))
+        )
+
+    all_evts = list(_telemetry.iter_events())
+    stats = _telemetry.cage_stats(all_evts, since_dt=None)
+
+    assert stats["cages"]["summary-missing"] == 2, (
+        "只有 phase.exit 观测面上的 2 条事件应计入，旧 auto_decide.decision 观测面上的 3 条不应计入"
+    )
+
+
+# ============================================================
+# change cages-observation-surface-fix：B 类四根笼子 retained 排除（task 3.3）
+# ============================================================
+
+
+def test_b_class_cages_retained_excluded_from_deletion_candidates(
+    isolate_telemetry: Path, capsys
+):
+    """codex-failed/archive-failed/implementer-failed/fixer-failed 在计数为 0 时
+    仍标注 retained，出现在 untriggered 与 retained 列表，但不出现在 deletion_candidates 中。
+
+    stale/max-rounds MUST NOT 纳入此断言（它们不加 retained 标注，按真实计数正常参与判定）。
+    """
+    b_class = {"codex-failed", "archive-failed", "implementer-failed", "fixer-failed"}
+
+    # 写入足够的 run 数（>= 默认 min_runs=5），但不触发任何 B 类笼子
+    for i in range(6):
+        _telemetry.emit_event(
+            _make_auto_decide_event("stale", f"run-{i}", _recent_ts(i))
+        )
+
+    ns = argparse.Namespace(since=None, min_runs=None)
+    _telemetry.cli_cages(ns)
+
+    out = capsys.readouterr().out.strip()
+    result = json.loads(out)
+
+    for name in b_class:
+        assert name in result["untriggered"], f"{name} 计数为 0 应出现在 untriggered"
+        assert name in result["retained"], f"{name} 应标注 retained"
+        assert name not in result["deletion_candidates"], (
+            f"{name} 已标注 retained，即使计数为 0 也 MUST NOT 出现在 deletion_candidates"
+        )
+
+    # stale 真实触发，天然不落入 deletion_candidates；max-rounds 未加 retained，
+    # 若计数为 0 应按既有语义正常出现在 deletion_candidates 中（不受本 change 影响）
+    assert "stale" not in result["deletion_candidates"]
+    assert "max-rounds" in result["deletion_candidates"]
+    assert "stale" not in result["retained"]
+    assert "max-rounds" not in result["retained"]
