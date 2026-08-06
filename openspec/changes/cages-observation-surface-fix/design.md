@@ -115,10 +115,12 @@ D-3 裁决的"整条替换"（`summary-missing`/`commit-not-found` 的 `_CAGE_DE
 
 ## 验收口径（对应 D-6）
 
-本 change 落地后，MUST 能用真实事件流验证修复生效：
+本 change 落地后，MUST 能用真实事件流验证修复生效。以下口径均为**确定性等式或带明确前置条件的断言**，MUST NOT 出现"约"/"大致"/"量级附近"等不可判定的措辞（round 4 spec-fix 修正）：
 
-1. 重映射后 `npc telemetry cages` 对 `summary-missing`/`commit-not-found` 的计数，MUST 与 `npc telemetry agg --by phase` 输出中对应 `outcome_reason`/`reasons` 字段的计数一致（数值随统计窗口变化，量级应落在 pattern-interrogation 实测的 18 次 / 4 次附近，而不是 0）。
-2. `summary-missing`/`commit-not-found` MUST NOT 再出现在 `npc telemetry cages` 输出的 `deletion_candidates` 中（原因从"计数非零、天然不在 untriggered 列表"自然满足，无需额外排除标注）。
-3. `codex-failed`/`archive-failed`/`implementer-failed`/`fixer-failed` 四根笼子 MUST 出现在输出的 `retained` 列表中，即使其计数仍为 0 也 MUST NOT 出现在 `deletion_candidates` 中。`stale`/`max-rounds`/`agent-timeout-exhausted` 均不在本 change 的 `retained` 标注范围内（`stale`/`max-rounds` 经 round 3 复核确认其观测面能捕获真实触发，`agent-timeout-exhausted` 经 round 2 复核同理），三者是否出现在 `deletion_candidates` 一律由其真实计数决定，不作强制断言（`stale` 实测 23 次非零，天然不落入；`max-rounds`/`agent-timeout-exhausted` 计数为 0 时如实落入 `deletion_candidates` 也不视为异常）。
+1. **计数一致性（精确等式，非近似）**：对同一份事件流、同一统计窗口（两条命令 `--since` 取值相同），定义左边为 `npc telemetry cages` 对 `summary-missing`（或 `commit-not-found`）给出的计数（即 `cage_stats()` 结果），右边为该事件流该窗口内满足 `kind == "phase.exit"` 且 `outcome_reason == "summary-missing"`（或 `"commit-not-found"`）的事件条数。MUST 断言左边 **==** 右边。pattern-interrogation 实测的 18 次 / 4 次仅作为非规范性背景说明当前数据集下的量级，不作为验收阈值——具体数值随事件流增长而变，不写入断言。
+2. **删除候选判定（带前置条件，非"永不"）**：
+   - 2a. WHEN 观察窗口内 `runs_observed >= min_runs_threshold` 且 `summary-missing`（或 `commit-not-found`）在新挂载的 `phase.exit` 观测面上的计数 > 0，THEN 该笼子 MUST NOT 出现在 `npc telemetry cages` 输出的 `deletion_candidates` 中。
+   - 2b（互补场景，本 change 论点关键）：WHEN 同一窗口内该计数确实为 0（即该窗口内该笼子对应的真实故障一次都没发生过），THEN 该笼子可以正常出现在 `deletion_candidates` 中——此时零计数是可信证据，不是观测缺失，MUST NOT 对其做人为排除。修复的目标是让"零计数"这个信号本身变得可信，不是让这两根笼子获得永久免删特权。
+3. `codex-failed`/`archive-failed`/`implementer-failed`/`fixer-failed` 四根笼子 MUST 出现在输出的 `retained` 列表中，即使其计数仍为 0 也 MUST NOT 出现在 `deletion_candidates` 中（这四根是显式、无条件的 `retained` 标注机制，与上面第 2 点针对 `summary-missing`/`commit-not-found` 的"计数驱动"判定是两种不同性质的保护，不可混淆）。`stale`/`max-rounds`/`agent-timeout-exhausted` 均不在本 change 的 `retained` 标注范围内（`stale`/`max-rounds` 经 round 3 复核确认其观测面能捕获真实触发，`agent-timeout-exhausted` 经 round 2 复核同理），三者是否出现在 `deletion_candidates` 一律由其真实计数决定，不作强制断言（`stale` 实测 23 次非零，天然不落入；`max-rounds`/`agent-timeout-exhausted` 计数为 0 时如实落入 `deletion_candidates` 也不视为异常）。
 
 对应确定性验证步骤见 `tasks.md`。

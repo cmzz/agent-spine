@@ -80,7 +80,7 @@ grep -n "max-rounds\|deletion_candidates\|retained" tests/test_telemetry_cages.p
 
 ## 5. 验收（D-6，MUST 用真实事件流自证）
 
-- [ ] 5.1 落地后跑 `npc telemetry cages --since 90d`，记录 `summary-missing`/`commit-not-found` 的计数
-- [ ] 5.2 跑 `npc telemetry agg --by phase --since 90d`，核对其 `outcome_reason`/`reasons` 字段（`phase in {implement, fix-r*}`）中 `summary-missing`/`commit-not-found` 的计数与 5.1 一致（数量级应落在 pattern-interrogation 实测的 18 次 / 4 次附近，不是 0）
-- [ ] 5.3 确认 `npc telemetry cages` 输出的 `deletion_candidates` 中 **不含** `summary-missing`/`commit-not-found`
-- [ ] 5.4 确认 `deletion_candidates` 中 **不含** `codex-failed`/`archive-failed`/`implementer-failed`/`fixer-failed`，且这 4 者均出现在输出的 `retained` 列表中；`stale`/`max-rounds`/`agent-timeout-exhausted` 均不在本 change 的 `retained` 标注范围内，三者是否出现在 `deletion_candidates` 由其真实计数决定，不作强制断言
+- [ ] 5.1 落地后跑 `npc telemetry cages --since 90d`，记录 `summary-missing`/`commit-not-found` 的计数（即 `cage_stats()` 结果，记为左边）
+- [ ] 5.2 用**同一个 `--since 90d` 窗口**，在同一份事件流上统计满足 `kind == "phase.exit"` 且 `outcome_reason == "summary-missing"`（或 `"commit-not-found"`）的事件条数（记为右边，例如用 `npc telemetry agg --by phase --since 90d` 输出中对应 reason 字段核对，或直接对原始事件流过滤计数）；断言左边 **==** 右边（精确相等，非"附近"/"量级相符"）。pattern-interrogation 实测的 18/4 只作背景说明，不作为断言目标写入报告
+- [ ] 5.3 确认：**若** 5.1/5.2 得到的计数 > 0，**则** `npc telemetry cages` 输出的 `deletion_candidates` 中 **不含** `summary-missing`/`commit-not-found`；**若** 该计数为 0，则该笼子出现在 `deletion_candidates` 中是**正确行为**（可信的零触发证据），MUST NOT 视为回归或缺陷
+- [ ] 5.4 确认 `deletion_candidates` 中 **不含** `codex-failed`/`archive-failed`/`implementer-failed`/`fixer-failed`，且这 4 者均出现在输出的 `retained` 列表中（这是显式、无条件的 `retained` 标注，与 5.3 针对 `summary-missing`/`commit-not-found` 的计数驱动判定性质不同）；`stale`/`max-rounds`/`agent-timeout-exhausted` 均不在本 change 的 `retained` 标注范围内，三者是否出现在 `deletion_candidates` 由其真实计数决定，不作强制断言

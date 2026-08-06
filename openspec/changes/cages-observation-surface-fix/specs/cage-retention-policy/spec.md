@@ -4,11 +4,22 @@
 
 `summary-missing` 与 `commit-not-found` 两根笼子的 `_CAGE_DEFS` 条目 SHALL 使用 `kind: "phase.exit"` + `filter_field: "outcome_reason"` + `filter_value` 分别为 `"summary-missing"` / `"commit-not-found"`，MUST NOT 继续使用 `kind: "auto_decide.decision"` + `trigger` 作为唯一观测面。该切换是**整条替换**（同一 `_CAGE_DEFS` 条目内直接改字段值），MUST NOT 同时保留新旧两个条目、MUST NOT 对同一次真实失败做并集或交集计数。原 `auto_decide.decision` 事件的 emit 逻辑不受本条目影响，仍照常落盘，仍可通过 `npc telemetry tail --kind auto_decide.decision` 单独查询。
 
-#### Scenario: 计数与 phase.exit 真实失败数一致
+#### Scenario: 计数与 phase.exit 真实失败数精确相等（非近似）
 
-- **WHEN** `implement` 或 `fix-rN` 阶段因 summary 文件缺失或 commit 未找到触发 `_do_phase_exit` 失败退出（`outcome_reason` 为 `"summary-missing"` 或 `"commit-not-found"`）
-- **THEN** `npc telemetry cages` 对 `summary-missing`/`commit-not-found` 的计数来自这些 `phase.exit` 事件
-- **AND** 该计数与 `npc telemetry agg --by phase` 输出中对应 reason 的计数一致
+- **WHEN** 对同一份事件流、同一统计窗口（两条比对命令使用相同的 `--since` 取值），分别计算 (a) `npc telemetry cages` 对 `summary-missing`（或 `commit-not-found`）给出的计数（即 `cage_stats()` 结果），以及 (b) 该事件流该窗口内满足 `kind == "phase.exit"` 且 `outcome_reason == "summary-missing"`（或 `"commit-not-found"`）的事件条数
+- **THEN** (a) 与 (b) MUST 精确相等（`==`）
+- **AND** 该等式 MUST NOT 用"约"/"大致"/"量级相符"等不可判定措辞表达；具体数值（如历史数据集中的 18 次/4 次）MUST NOT 作为断言目标写入验收结果，只断言"二者相等"这一关系式恒成立
+
+#### Scenario: 观察窗口内有真实触发时不得出现在删除候选
+
+- **WHEN** 观察窗口内 `runs_observed >= min_runs_threshold`，且 `summary-missing`（或 `commit-not-found`）在新挂载的 `phase.exit` 观测面上的计数 > 0
+- **THEN** 该笼子 MUST NOT 出现在 `npc telemetry cages` 输出的 `deletion_candidates` 中
+
+#### Scenario: 同一笼子在真实零触发窗口内可以落入删除候选（本 change 论点关键）
+
+- **WHEN** 观察窗口内 `runs_observed >= min_runs_threshold`，且 `summary-missing`（或 `commit-not-found`）在新挂载的 `phase.exit` 观测面上的计数为 0（即该窗口内对应真实故障确实一次都没发生）
+- **THEN** 该笼子按 `cage_stats()`/`deletion_candidates` 既有语义正常参与判定，可以出现在 `deletion_candidates` 中
+- **AND** 此为正确行为、不是缺陷或回归——本 change 修复的目标是让"零计数"这一信号本身重新变得可信（观测面已挂载到真实故障发生处），而不是让这两根笼子获得脱离真实计数的永久免删特权
 
 #### Scenario: auto_decide.decision 事件仍可在被显式调用时产生并查询
 
