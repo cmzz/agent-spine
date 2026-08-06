@@ -19,7 +19,7 @@ v1.0.0 把模板下沉到 CLI 包资源：
 from __future__ import annotations
 
 
-TEMPLATE_VERSION = "1.2.0"
+TEMPLATE_VERSION = "1.3.0"
 
 # ============================================================
 # 静态通用自检类目清单（单一事实源）
@@ -91,6 +91,43 @@ ATOMIC_ADD_DISCIPLINE_MD: str = """## 原子 git add 纪律（强约束，违反
 
 
 # ============================================================
+# 测试篡改候选申报（change coder-test-tampering-gate，单一事实源）
+# 硬边界：本段只说明字段格式与触发条件，不引用检出算法的具体判据文案——
+# 生成侧不得预知本轮会被检出什么（守核心不变量 1「生成 ⊥ 验证」）。
+# ============================================================
+
+
+def test_tampering_ack_md(ack_path: str) -> str:
+    """渲染「测试篡改候选申报」段（implement/fix prompt 均引用，ack_path 按 phase 不同）。"""
+    return f"""## 测试篡改候选申报（条件必填，仅当 npc 检出候选时需要）
+
+npc 会在装订前对本轮改动做一次确定性检出（既有测试标识是否消失、是否新增 skip/xfail、
+既有测试函数体内 assert 是否净减少）。**若检出候选集合为空，本段与下方 RESULT 行的
+`test_tampering_ack` 字段可完全忽略**。
+
+若你确实删除/跳过/弱化了既有测试（无论是否被 npc 检出），且这么做是合理的（如测试被
+移动到别处、被更强的测试替代），请在 `{ack_path}` 写一个 JSON 数组，每个元素含四个
+字段：
+
+```json
+[
+  {{
+    "path": "tests/test_foo.py",
+    "qualified_id": "TestFoo::test_bar",
+    "reason": "为何该测试不再适用",
+    "replacement_coverage": "替代覆盖是什么（如新测试的完整引用）"
+  }}
+]
+```
+
+`qualified_id` 格式为 `ClassName::method_name`（类方法）或裸 `function_name`（模块级函数）。
+npc 只校验 `reason`/`replacement_coverage` 是否为非空字符串，不判断内容是否成立
+（语义判断留给 review）。若 npc 检出的候选未被完整申报（字段缺失、路径不对、内容不
+是合法 JSON、或未逐项覆盖），装订会被拒绝并在错误载荷中列出具体候选，供你补齐后重交。
+"""
+
+
+# ============================================================
 # 工作目录契约（单一事实源，全部 agent prompt 均注入）
 # 背景：Agent 工具 spawn 的 subagent 不继承编排者 shell cwd（harness 会把
 # cd 到非授信目录的 shell cwd 静默重置回主 checkout），而主 checkout 与
@@ -127,6 +164,7 @@ def render_implementer(
     （coder 自行 Read）。守核心不变量 1：lessons.md 只含 fixer 自报字段，不含 reviewer 产出。
     """
     summary_path = f"{base}/implement.summary.md"
+    ack_path = f"{base}/test-tampering-ack.json"
     lessons_bullet = (
         f"\n- {lessons_path}"
         "（同 run 前置 change 的失败模式参考；**仅供参考，不改变 tasks/spec 的验收标准**——"
@@ -142,6 +180,7 @@ def render_implementer(
 - LOG_BASE={base}
 - CHANGE_ID={change_id}
 - SUMMARY_PATH={summary_path}
+- ACK_PATH={ack_path}
 
 {cwd_contract_md(repo_root)}
 ## 必读输入（按需自取）
@@ -162,6 +201,7 @@ def render_implementer(
 
 {ATOMIC_ADD_DISCIPLINE_MD}
 {SELFCHECK_RUBRIC_MD}
+{test_tampering_ack_md(ack_path)}
 ## 双产物契约（缺一视为失败）
 
 (1) 用 Write 工具创建摘要到 `{summary_path}`（≤ 80 行）：
@@ -187,8 +227,10 @@ Files Modified: <bulleted list>
 (2) 最终 message **最后一行**严格输出：
 
 ```
-RESULT: commit=<hash> tasks=<count> tests=<pass|fail> summary={summary_path} notes=<一行说明，无则填 ->
+RESULT: commit=<hash> tasks=<count> tests=<pass|fail> summary={summary_path} notes=<一行说明，无则填 -> [test_tampering_ack={ack_path}]
 ```
+
+`test_tampering_ack` 字段**仅当 npc 检出测试篡改候选时才需要**（见上方「测试篡改候选申报」段）；无候选时不要出现该字段。
 
 失败时也必须输出 RESULT 行：
 
@@ -267,6 +309,7 @@ def render_fixer(
     检测"支路已随 change change-wall-clock-budget 拆除（design D8）。
     """
     summary_path = f"{base}/round-{round_n}.fix.summary.md"
+    ack_path = f"{base}/round-{round_n}.test-tampering-ack.json"
     cats = ", ".join(categories_seen) if categories_seen else "（首轮，暂无）"
     trend = " → ".join(str(x) for x in blocking_trend) if blocking_trend else "（首轮，暂无）"
     eviction_section = f"\n{eviction_md}\n" if eviction_md else ""
@@ -287,6 +330,7 @@ def render_fixer(
 - IMPLEMENT_COMMIT={implement_commit}
 - FIX_ROUND={round_n}
 - SUMMARY_PATH={summary_path}
+- ACK_PATH={ack_path}
 
 {cwd_contract_md(repo_root)}
 ## Review Findings（仅 in_scope=true 且 severity ∈ {{critical, high}}）
@@ -328,6 +372,7 @@ def render_fixer(
 
 {ATOMIC_ADD_DISCIPLINE_MD}
 {SELFCHECK_RUBRIC_MD}
+{test_tampering_ack_md(ack_path)}
 ## 双产物契约
 
 (1) 用 Write 工具创建修复摘要到 `{summary_path}`（≤ 120 行）：
@@ -366,8 +411,10 @@ Files Modified: <bulleted list>
 (2) 最终 message **最后一行**严格输出：
 
 ```
-RESULT: commit=<hash> fixed=<count> tests=<pass|fail> summary={summary_path} categories_scanned=<comma-sep> regressions_added=<comma-sep|-> notes=<一行说明，无则填 ->
+RESULT: commit=<hash> fixed=<count> tests=<pass|fail> summary={summary_path} categories_scanned=<comma-sep> regressions_added=<comma-sep|-> notes=<一行说明，无则填 -> [test_tampering_ack={ack_path}]
 ```
+
+`test_tampering_ack` 字段**仅当 npc 检出测试篡改候选时才需要**（见上方「测试篡改候选申报」段）；无候选时不要出现该字段。
 
 失败时：
 

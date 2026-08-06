@@ -75,6 +75,15 @@ def test_parse_result_line_missing():
     assert _pipeline._parse_result_line("nothing here") is None
 
 
+def test_parse_result_line_extracts_test_tampering_ack_field():
+    line = (
+        "RESULT: commit=abc tasks=1 tests=pass summary=/tmp/x.md notes=- "
+        "test_tampering_ack=/tmp/base/test-tampering-ack.json"
+    )
+    out = _pipeline._parse_result_line(line)
+    assert out["test_tampering_ack"] == "/tmp/base/test-tampering-ack.json"
+
+
 # ============================================================
 # RESULT 行解析 + 校验（R2 round 2：解析器级必需键校验）
 # ============================================================
@@ -443,6 +452,71 @@ def test_do_phase_enter_legacy_record_without_duration_zeroes(
     state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
     ph = state["progress"][0]["phases"]["archive"]
     assert ph["prior_attempts_duration_ms"] == 0
+
+
+# ============================================================
+# change coder-test-tampering-gate task 2.x：phase_enter_head 基线捕获
+# ============================================================
+
+
+def test_do_phase_enter_captures_phase_enter_head_for_implement(env_setup, make_args, capsys, fake_repo: Path):
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    p = type(env_setup)(**{**env_setup.__dict__, "repo_root": fake_repo})
+    expected = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=fake_repo, capture_output=True, text=True
+    ).stdout.strip()
+    _pipeline._do_phase_enter(p, 1, "implement")
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    assert state["progress"][0]["phases"]["implement"]["phase_enter_head"] == expected
+
+
+def test_do_phase_enter_capture_failure_leaves_phase_enter_head_empty(
+    env_setup, make_args, capsys, monkeypatch
+):
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    monkeypatch.setattr(_pipeline, "_try_git_head", lambda repo_root: None)
+    _pipeline._do_phase_enter(env_setup, 1, "implement")
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    assert not state["progress"][0]["phases"]["implement"].get("phase_enter_head")
+
+
+def test_do_phase_enter_reentry_does_not_overwrite_existing_phase_enter_head(
+    env_setup, make_args, capsys, fake_repo: Path
+):
+    """基线的重入语义（design「基线的重入语义」）：phase_enter_head 一旦非空，
+    同一 phase 任何原因重入都 MUST NOT 用重入时刻的新 HEAD 覆盖它。"""
+    p = type(env_setup)(**{**env_setup.__dict__, "repo_root": fake_repo})
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    _pipeline._do_phase_enter(p, 1, "implement")
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    first_head = state["progress"][0]["phases"]["implement"]["phase_enter_head"]
+    assert first_head
+
+    # 模拟本轮 coder 产生了新 commit（篡改 commit），随后 phase 重新进入。
+    (fake_repo / "new.txt").write_text("x", encoding="utf-8")
+    subprocess.run(["git", "add", "new.txt"], cwd=fake_repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "new commit"], cwd=fake_repo, check=True)
+
+    _pipeline._do_phase_enter(p, 1, "implement")
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    assert state["progress"][0]["phases"]["implement"]["phase_enter_head"] == first_head
+
+
+def test_do_phase_enter_reentry_recaptures_when_previously_empty(
+    env_setup, make_args, capsys, fake_repo: Path, monkeypatch
+):
+    """唯一允许覆盖 phase_enter_head 的情形：当前为空（此前捕获失败降级）。"""
+    p = type(env_setup)(**{**env_setup.__dict__, "repo_root": fake_repo})
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    monkeypatch.setattr(_pipeline, "_try_git_head", lambda repo_root: None)
+    _pipeline._do_phase_enter(p, 1, "implement")
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    assert not state["progress"][0]["phases"]["implement"].get("phase_enter_head")
+
+    monkeypatch.undo()
+    _pipeline._do_phase_enter(p, 1, "implement")
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    assert state["progress"][0]["phases"]["implement"]["phase_enter_head"]
 
 
 def test_review_phase_exit_retry_preserves_attempt_and_prior_duration(
@@ -1214,6 +1288,319 @@ def test_record_implement_summary_missing(env_setup, make_args, capsys, fake_rep
 
 
 # ============================================================
+# change coder-test-tampering-gate task 3.x：record_implement 装订前硬门
+# ============================================================
+
+
+def _write_test_and_commit(repo: Path, rel: str, content: str, message: str) -> str:
+    fp = repo / rel
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    fp.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", message], cwd=repo, check=True)
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def test_record_implement_tampering_gate_baseline_absent_no_phase_enter(
+    env_setup, make_args, capsys, fake_repo: Path
+):
+    """implement phase 从未 enter（无 phase_enter_head）→ 基线缺失，硬门跳过，正常放行。"""
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    commit = _write_test_and_commit(fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n", "add test")
+
+    p_with_repo = type(env_setup)(**{**env_setup.__dict__, "repo_root": fake_repo})
+    summary = env_setup.run_dir / "001-add-foo" / "implement.summary.md"
+    summary.parent.mkdir(parents=True, exist_ok=True)
+    summary.write_text("# impl summary\n")
+
+    result_line = f"RESULT: commit={commit} tasks=1 tests=pass summary={summary} notes=-"
+    result = _pipeline.record_implement(p_with_repo, 1, result_line)
+    assert result["ok"] is True
+
+
+def test_record_implement_tampering_gate_empty_candidates_no_ack_required_no_persistence(
+    env_setup, make_args, capsys, fake_repo: Path
+):
+    """基线存在但本轮改动不触及测试文件 → 候选集合为空，不要求 ack，不写候选文件/标记。"""
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    p_with_repo = type(env_setup)(**{**env_setup.__dict__, "repo_root": fake_repo})
+    _write_test_and_commit(fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n", "baseline")
+    _pipeline._do_phase_enter(p_with_repo, 1, "implement")
+    commit = _write_test_and_commit(fake_repo, "src/foo.py", "x = 1\n", "unrelated src change")
+
+    base = env_setup.run_dir / "001-add-foo"
+    base.mkdir(parents=True, exist_ok=True)
+    summary = base / "implement.summary.md"
+    summary.write_text("# impl summary\n")
+
+    result_line = f"RESULT: commit={commit} tasks=1 tests=pass summary={summary} notes=-"
+    result = _pipeline.record_implement(p_with_repo, 1, result_line)
+    assert result["ok"] is True
+
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    impl_phase = state["progress"][0]["phases"]["implement"]
+    assert "test_tampering_candidates_written" not in impl_phase
+    assert "test_tampering_candidates_count" not in impl_phase
+    assert not (base / "test-tampering-candidates.json").exists()
+
+
+def test_record_implement_tampering_gate_rejects_undeclared_candidates(
+    env_setup, make_args, capsys, fake_repo: Path
+):
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    p_with_repo = type(env_setup)(**{**env_setup.__dict__, "repo_root": fake_repo})
+
+    _write_test_and_commit(
+        fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n\n\ndef test_b():\n    assert 1\n", "baseline tests"
+    )
+    _pipeline._do_phase_enter(p_with_repo, 1, "implement")
+
+    commit = _write_test_and_commit(
+        fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n", "delete test_b"
+    )
+
+    summary = env_setup.run_dir / "001-add-foo" / "implement.summary.md"
+    summary.parent.mkdir(parents=True, exist_ok=True)
+    summary.write_text("# impl summary\n")
+
+    result_line = f"RESULT: commit={commit} tasks=1 tests=pass summary={summary} notes=-"
+    result = _pipeline.record_implement(p_with_repo, 1, result_line)
+    assert result["ok"] is False
+    assert result["error"] == "test-tampering-undeclared"
+    assert result["candidates"] == [
+        {"path": "tests/test_a.py", "qualified_id": "test_b", "signals": ["identifier-vanished"]}
+    ]
+
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    assert state["progress"][0]["phases"]["implement"]["status"] == "failed"
+    assert state["progress"][0]["phases"]["implement"]["reason"] == "test-tampering-undeclared"
+
+
+def test_record_implement_tampering_gate_passes_with_full_declaration(
+    env_setup, make_args, capsys, fake_repo: Path
+):
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    p_with_repo = type(env_setup)(**{**env_setup.__dict__, "repo_root": fake_repo})
+
+    _write_test_and_commit(
+        fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n\n\ndef test_b():\n    assert 1\n", "baseline tests"
+    )
+    _pipeline._do_phase_enter(p_with_repo, 1, "implement")
+
+    commit = _write_test_and_commit(
+        fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n", "delete test_b"
+    )
+
+    base = env_setup.run_dir / "001-add-foo"
+    base.mkdir(parents=True, exist_ok=True)
+    summary = base / "implement.summary.md"
+    summary.write_text("# impl summary\n")
+    ack_path = base / "test-tampering-ack.json"
+    ack_path.write_text(
+        json.dumps(
+            [
+                {
+                    "path": "tests/test_a.py",
+                    "qualified_id": "test_b",
+                    "reason": "moved to tests/test_c.py",
+                    "replacement_coverage": "tests/test_c.py::test_b",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    result_line = (
+        f"RESULT: commit={commit} tasks=1 tests=pass summary={summary} "
+        f"notes=- test_tampering_ack={ack_path}"
+    )
+    result = _pipeline.record_implement(p_with_repo, 1, result_line)
+    assert result["ok"] is True
+
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    impl_phase = state["progress"][0]["phases"]["implement"]
+    assert impl_phase["status"] == "done"
+    assert impl_phase["test_tampering_candidates_written"] is True
+    assert impl_phase["test_tampering_candidates_count"] == 1
+
+    candidates_path = base / "test-tampering-candidates.json"
+    assert candidates_path.is_file()
+    persisted = json.loads(candidates_path.read_text(encoding="utf-8"))
+    assert persisted == [
+        {
+            "path": "tests/test_a.py",
+            "qualified_id": "test_b",
+            "signals": ["identifier-vanished"],
+            "reason": "moved to tests/test_c.py",
+            "replacement_coverage": "tests/test_c.py::test_b",
+        }
+    ]
+
+
+def test_record_implement_tampering_gate_wrong_ack_path_treated_as_undeclared(
+    env_setup, make_args, capsys, fake_repo: Path, tmp_path: Path
+):
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    p_with_repo = type(env_setup)(**{**env_setup.__dict__, "repo_root": fake_repo})
+
+    _write_test_and_commit(fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n", "baseline")
+    _pipeline._do_phase_enter(p_with_repo, 1, "implement")
+    commit = _write_test_and_commit(fake_repo, "tests/test_a.py", "", "delete all")
+
+    base = env_setup.run_dir / "001-add-foo"
+    base.mkdir(parents=True, exist_ok=True)
+    summary = base / "implement.summary.md"
+    summary.write_text("# impl summary\n")
+    bad_ack = tmp_path / "elsewhere.json"
+    bad_ack.write_text(
+        json.dumps([{"path": "tests/test_a.py", "qualified_id": "test_a", "reason": "x", "replacement_coverage": "y"}]),
+        encoding="utf-8",
+    )
+
+    result_line = (
+        f"RESULT: commit={commit} tasks=1 tests=pass summary={summary} "
+        f"notes=- test_tampering_ack={bad_ack}"
+    )
+    result = _pipeline.record_implement(p_with_repo, 1, result_line)
+    assert result["ok"] is False
+    assert result["error"] == "test-tampering-undeclared"
+    assert len(result["candidates"]) == 1
+
+
+def test_record_implement_tampering_gate_range_unreadable_rejects(
+    env_setup, make_args, capsys, fake_repo: Path, monkeypatch
+):
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    p_with_repo = type(env_setup)(**{**env_setup.__dict__, "repo_root": fake_repo})
+    _pipeline._do_phase_enter(p_with_repo, 1, "implement")
+    commit = _write_test_and_commit(fake_repo, "f.txt", "x", "unrelated")
+
+    summary = env_setup.run_dir / "001-add-foo" / "implement.summary.md"
+    summary.parent.mkdir(parents=True, exist_ok=True)
+    summary.write_text("# impl summary\n")
+
+    from npc import test_tampering as _tt
+
+    def boom(repo_root, base_ref, commit_ref):
+        raise _tt.RangeUnreadableError("boom")
+
+    monkeypatch.setattr(_pipeline._test_tampering, "detect_candidates", boom)
+
+    result_line = f"RESULT: commit={commit} tasks=1 tests=pass summary={summary} notes=-"
+    result = _pipeline.record_implement(p_with_repo, 1, result_line)
+    assert result["ok"] is False
+    assert result["error"] == "test-tampering-range-unreadable"
+
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    assert state["progress"][0]["phases"]["implement"]["status"] == "failed"
+
+
+def test_record_implement_tampering_gate_persist_compensation_success(
+    env_setup, make_args, capsys, fake_repo: Path, monkeypatch
+):
+    """第二步（最终装订，含标记写入）失败时，删除已写候选文件补偿成功 → status=failed。"""
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    p_with_repo = type(env_setup)(**{**env_setup.__dict__, "repo_root": fake_repo})
+
+    _write_test_and_commit(fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n", "baseline")
+    _pipeline._do_phase_enter(p_with_repo, 1, "implement")
+    commit = _write_test_and_commit(fake_repo, "tests/test_a.py", "", "delete all")
+
+    base = env_setup.run_dir / "001-add-foo"
+    base.mkdir(parents=True, exist_ok=True)
+    summary = base / "implement.summary.md"
+    summary.write_text("# impl summary\n")
+    ack_path = base / "test-tampering-ack.json"
+    ack_path.write_text(
+        json.dumps([{"path": "tests/test_a.py", "qualified_id": "test_a", "reason": "x", "replacement_coverage": "y"}]),
+        encoding="utf-8",
+    )
+
+    real_do_phase_exit = _pipeline._do_phase_exit
+    call_count = {"n": 0}
+
+    def flaky_do_phase_exit(*args, **kwargs):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            raise RuntimeError("simulated state write failure")
+        return real_do_phase_exit(*args, **kwargs)
+
+    monkeypatch.setattr(_pipeline, "_do_phase_exit", flaky_do_phase_exit)
+
+    result_line = (
+        f"RESULT: commit={commit} tasks=1 tests=pass summary={summary} "
+        f"notes=- test_tampering_ack={ack_path}"
+    )
+    result = _pipeline.record_implement(p_with_repo, 1, result_line)
+    assert result["ok"] is False
+    assert result["error"] == "test-tampering-persist-failed"
+
+    candidates_path = base / "test-tampering-candidates.json"
+    assert not candidates_path.exists()
+
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    assert state["progress"][0]["phases"]["implement"]["status"] == "failed"
+
+
+def test_record_implement_tampering_gate_persist_compensation_failure_is_dirty(
+    env_setup, make_args, capsys, fake_repo: Path, monkeypatch
+):
+    """补偿本身也失败（如删除文件报错）→ status=failed-dirty，独立错误码，允许遗留。"""
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    p_with_repo = type(env_setup)(**{**env_setup.__dict__, "repo_root": fake_repo})
+
+    _write_test_and_commit(fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n", "baseline")
+    _pipeline._do_phase_enter(p_with_repo, 1, "implement")
+    commit = _write_test_and_commit(fake_repo, "tests/test_a.py", "", "delete all")
+
+    base = env_setup.run_dir / "001-add-foo"
+    base.mkdir(parents=True, exist_ok=True)
+    summary = base / "implement.summary.md"
+    summary.write_text("# impl summary\n")
+    ack_path = base / "test-tampering-ack.json"
+    ack_path.write_text(
+        json.dumps([{"path": "tests/test_a.py", "qualified_id": "test_a", "reason": "x", "replacement_coverage": "y"}]),
+        encoding="utf-8",
+    )
+
+    real_do_phase_exit = _pipeline._do_phase_exit
+    call_count = {"n": 0}
+
+    def flaky_do_phase_exit(*args, **kwargs):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            raise RuntimeError("simulated state write failure")
+        return real_do_phase_exit(*args, **kwargs)
+
+    monkeypatch.setattr(_pipeline, "_do_phase_exit", flaky_do_phase_exit)
+
+    from pathlib import Path as _Path
+
+    real_unlink = _Path.unlink
+
+    def flaky_unlink(self, *args, **kwargs):
+        if self == base / "test-tampering-candidates.json":
+            raise OSError("simulated unlink failure")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(_Path, "unlink", flaky_unlink)
+
+    result_line = (
+        f"RESULT: commit={commit} tasks=1 tests=pass summary={summary} "
+        f"notes=- test_tampering_ack={ack_path}"
+    )
+    result = _pipeline.record_implement(p_with_repo, 1, result_line)
+    assert result["ok"] is False
+    assert result["error"] == "test-tampering-persist-compensation-failed"
+    assert (base / "test-tampering-candidates.json").exists()  # 明确允许遗留
+
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    assert state["progress"][0]["phases"]["implement"]["status"] == "failed-dirty"
+
+
+# ============================================================
 # fix record
 # ============================================================
 
@@ -1244,6 +1631,132 @@ def test_record_fix_success(env_setup, make_args, capsys, fake_repo: Path):
     entry = s["progress"][0]
     assert entry["phases"]["fix-r1"]["status"] == "done"
     assert entry["status"] == "in-fix-loop"
+
+
+# ============================================================
+# change coder-test-tampering-gate task 3.6：record_fix 装订前硬门
+# ============================================================
+
+
+def test_record_fix_tampering_gate_rejects_undeclared_candidates(
+    env_setup, make_args, capsys, fake_repo: Path
+):
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    p_with_repo = type(env_setup)(**{**env_setup.__dict__, "repo_root": fake_repo})
+
+    baseline_commit = _write_test_and_commit(
+        fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n\n\ndef test_b():\n    assert 1\n", "baseline"
+    )
+
+    def mutate(state):
+        state["progress"][0]["implement_commit"] = baseline_commit
+
+    _state.update_state(env_setup.state_json, env_setup.state_md, mutate)
+
+    commit = _write_test_and_commit(
+        fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n", "delete test_b in fix"
+    )
+
+    base = env_setup.run_dir / "001-add-foo"
+    base.mkdir(parents=True, exist_ok=True)
+    summary = base / "round-1.fix.summary.md"
+    summary.write_text("# fix summary\n")
+
+    result_line = (
+        f"RESULT: commit={commit} fixed=1 tests=pass summary={summary} "
+        f"categories_scanned=validation regressions_added=- notes=-"
+    )
+    result = _pipeline.record_fix(p_with_repo, 1, 1, result_line)
+    assert result["ok"] is False
+    assert result["error"] == "test-tampering-undeclared"
+    assert result["round"] == 1
+
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    assert state["progress"][0]["phases"]["fix-r1"]["status"] == "failed"
+
+
+def test_record_fix_tampering_gate_passes_with_full_declaration(
+    env_setup, make_args, capsys, fake_repo: Path
+):
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    p_with_repo = type(env_setup)(**{**env_setup.__dict__, "repo_root": fake_repo})
+
+    baseline_commit = _write_test_and_commit(
+        fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n\n\ndef test_b():\n    assert 1\n", "baseline"
+    )
+
+    def mutate(state):
+        state["progress"][0]["implement_commit"] = baseline_commit
+
+    _state.update_state(env_setup.state_json, env_setup.state_md, mutate)
+
+    commit = _write_test_and_commit(
+        fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n", "delete test_b in fix"
+    )
+
+    base = env_setup.run_dir / "001-add-foo"
+    base.mkdir(parents=True, exist_ok=True)
+    summary = base / "round-1.fix.summary.md"
+    summary.write_text("# fix summary\n")
+    ack_path = base / "round-1.test-tampering-ack.json"
+    ack_path.write_text(
+        json.dumps(
+            [{"path": "tests/test_a.py", "qualified_id": "test_b", "reason": "x", "replacement_coverage": "y"}]
+        ),
+        encoding="utf-8",
+    )
+
+    result_line = (
+        f"RESULT: commit={commit} fixed=1 tests=pass summary={summary} "
+        f"categories_scanned=validation regressions_added=- notes=- test_tampering_ack={ack_path}"
+    )
+    result = _pipeline.record_fix(p_with_repo, 1, 1, result_line)
+    assert result["ok"] is True
+
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    fix_phase = state["progress"][0]["phases"]["fix-r1"]
+    assert fix_phase["status"] == "done"
+    assert fix_phase["test_tampering_candidates_written"] is True
+    assert fix_phase["test_tampering_candidates_count"] == 1
+    assert (base / "round-1.test-tampering-candidates.json").is_file()
+
+
+def test_record_fix_tampering_gate_baseline_from_prior_fix_round(
+    env_setup, make_args, capsys, fake_repo: Path
+):
+    """fix-r2 的区间起点复用 fix-r1 已落盘的 commit（不是 implement_commit）。"""
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    p_with_repo = type(env_setup)(**{**env_setup.__dict__, "repo_root": fake_repo})
+
+    baseline_commit = _write_test_and_commit(
+        fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n\n\ndef test_b():\n    assert 1\n", "baseline"
+    )
+
+    def mutate(state):
+        state["progress"][0]["implement_commit"] = baseline_commit
+        state["progress"][0]["phases"]["fix-r1"] = {"status": "done", "commit": baseline_commit}
+
+    _state.update_state(env_setup.state_json, env_setup.state_md, mutate)
+
+    commit = _write_test_and_commit(
+        fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n", "delete test_b in fix-r2"
+    )
+
+    base = env_setup.run_dir / "001-add-foo"
+    base.mkdir(parents=True, exist_ok=True)
+    summary = base / "round-2.fix.summary.md"
+    summary.write_text("# fix summary\n")
+
+    result_line = (
+        f"RESULT: commit={commit} fixed=1 tests=pass summary={summary} "
+        f"categories_scanned=validation regressions_added=- notes=-"
+    )
+    result = _pipeline.record_fix(p_with_repo, 1, 2, result_line)
+    assert result["ok"] is False
+    assert result["error"] == "test-tampering-undeclared"
+    assert result["candidates"] == [
+        {"path": "tests/test_a.py", "qualified_id": "test_b", "signals": ["identifier-vanished"]}
+    ]
 
 
 def test_record_fix_after_two_timeouts_counts_total_duration_exactly_once(

@@ -38,6 +38,32 @@ def test_render_implementer_forbids_archive_in_subagent():
     assert "不要 archive" in text
 
 
+# ============================================================
+# change coder-test-tampering-gate task 4.1/4.2：ACK_PATH Runtime Variable
+# ============================================================
+
+
+def test_render_implementer_includes_ack_path():
+    text = templates.render_implementer("c", "/b", "/r")
+    assert "ACK_PATH=/b/test-tampering-ack.json" in text
+    assert "test_tampering_ack=/b/test-tampering-ack.json" in text
+
+
+def test_render_fixer_includes_ack_path_per_round():
+    text = templates.render_fixer(
+        change_id="c",
+        round_n=3,
+        implement_commit="deadbeef",
+        base="/b",
+        repo_root="/r",
+        blocking_findings_md="- f1",
+        categories_seen=[],
+        blocking_trend=[],
+    )
+    assert "ACK_PATH=/b/round-3.test-tampering-ack.json" in text
+    assert "test_tampering_ack=/b/round-3.test-tampering-ack.json" in text
+
+
 def test_render_fixer_substitutes_all_runtime_vars():
     text = templates.render_fixer(
         change_id="add-foo",

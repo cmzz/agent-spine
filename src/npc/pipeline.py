@@ -37,6 +37,7 @@ from . import (
     schema as _schema,
     state as _state,
     telemetry as _telemetry,
+    test_tampering as _test_tampering,
     trend as _trend,
     verify as _verify,
 )
@@ -308,6 +309,14 @@ def _do_phase_enter(
             "attempt": attempt_n,
             "prior_attempts_duration_ms": prior_ms,
         }
+        if phase == "implement":
+            # change coder-test-tampering-gate（检出基线）：phase_enter_head MUST 只在
+            # 首次进入时捕获一次；同一 phase 任何原因重入（超时重派、或本硬门拒绝装订
+            # 后的重交）MUST NOT 用重入时刻的新 HEAD 覆盖已存在的非空值——否则已产生的
+            # 篡改 commit 会被"洗出"检出区间，硬门被绕过（design「基线的重入语义」）。
+            # 唯一允许覆盖的情形是该字段当前为空（此前捕获失败降级为不可验证）。
+            prior_phase_enter_head = (existing or {}).get("phase_enter_head")
+            new_phase["phase_enter_head"] = prior_phase_enter_head or _try_git_head(p.repo_root)
         # round-2 fix F1：搬运 timeout_retries/timeout_last_ts（见 _carry_timeout_retry_metadata）。
         # 必须在 **extra 之前完成，让显式传入的 extra（若真的携带同名字段）仍可覆盖。
         _carry_timeout_retry_metadata(existing, new_phase)
@@ -921,12 +930,26 @@ def _render_focus(
     implement_commit: str | None,
     base: Path | None = None,
     project_context_override: Path | None = None,
+    entry: dict | None = None,
 ) -> tuple[str, str, int]:
-    """渲染 focus 文本；返回 (text, project_context_source, fixed_history_count)。"""
+    """渲染 focus 文本；返回 (text, project_context_source, fixed_history_count)。
+
+    Raises:
+        focus.TestTamperingHistoryError: 某 phase 标记 test_tampering_candidates_written=true
+            但对应候选申报文件缺失/损坏/不满足 schema——fail-closed，调用方 MUST NOT
+            继续渲染出一份看似完整的 focus 文本（见 spec.md「通过硬门的候选与申报
+            内容 MUST 进入 review 输入供其审查」）。
+    """
     ctx, src = _focus.load_project_context(p.repo_root, project_context_override)
     fixed_count = 0
+    tampering_md = ""
+    if entry is not None and base is not None:
+        phase_flags = _focus._test_tampering_phase_flags(entry, round_n)
+        items = _focus.extract_test_tampering_declarations(base, round_n, phase_flags)
+        if items:
+            tampering_md = _focus.render_test_tampering_section(items)
     if round_n == 0:
-        text = _focus._round_0_template(change_id, ctx)
+        text = _focus._round_0_template(change_id, ctx, test_tampering_md=tampering_md)
     else:
         if not implement_commit:
             raise ValueError("round>=1 时必须提供 implement_commit")
@@ -938,7 +961,8 @@ def _render_focus(
                 history_md = _focus.render_fixed_history_section(items)
                 _focus.write_fixed_history_json(base, items)
         text = _focus._round_n_template(
-            change_id, round_n, implement_commit, ctx, fixed_history_md=history_md
+            change_id, round_n, implement_commit, ctx,
+            fixed_history_md=history_md, test_tampering_md=tampering_md,
         )
     return text, src, fixed_count
 
@@ -1096,10 +1120,22 @@ def run_review_round(
     impl_phase = (entry.get("phases") or {}).get("implement") or {}
     implement_commit = impl_phase.get("commit")
 
-    # 1. focus（round>=1 时自动注入 Already-Fixed History）
-    focus_text, ctx_src, fixed_history_count = _render_focus(
-        p, change_id, round_n, implement_commit, base=base
-    )
+    # 1. focus（round>=1 时自动注入 Already-Fixed History；候选申报读取失败 fail-closed）
+    try:
+        focus_text, ctx_src, fixed_history_count = _render_focus(
+            p, change_id, round_n, implement_commit, base=base, entry=entry
+        )
+    except _focus.TestTamperingHistoryError as e:
+        _io.emit(
+            {
+                "ok": False,
+                "seq": seq,
+                "round": round_n,
+                "error": "test-tampering-history-missing",
+                "detail": str(e),
+            }
+        )
+        raise SystemExit(1) from e
     (base / f"round-{round_n}.focus.md").write_text(focus_text, encoding="utf-8")
 
     # 2. phase enter
@@ -1347,6 +1383,19 @@ def _git_head(repo_root: Path) -> str:
         stderr = getattr(exc, "stderr", "") or ""
         raise _GitHeadError(stderr.strip()[:500]) from exc
     return out.stdout.strip()
+
+
+def _try_git_head(repo_root: Path) -> str | None:
+    """``git rev-parse HEAD``，失败（非 git 环境等）返回 None 而不抛异常。
+
+    供 change coder-test-tampering-gate 的 ``phase_enter_head`` 基线捕获使用：
+    捕获失败即「基线缺失（baseline-absent）」，检出侧降级为不可验证、正常放行，
+    不得阻断 phase enter 本身。
+    """
+    try:
+        return _git_head(repo_root)
+    except _GitHeadError:
+        return None
 
 
 def _archive_effect_happened(repo_root: Path, change_id: str) -> bool:
@@ -1819,6 +1868,201 @@ def _parse_and_validate_result_line(
     return parsed, missing
 
 
+# ============================================================
+# 测试篡改确定性检出硬门（change coder-test-tampering-gate）
+# ============================================================
+
+_FIX_PHASE_RE = re.compile(r"^fix-r(\d+)$")
+
+
+def _test_tampering_baseline_ref(entry: dict, phase: str) -> str | None:
+    """本轮 phase 区间起点：``implement`` 用 ``phase_enter_head``；``fix-rN`` 用上一
+    phase 已落盘的 commit（``implement_commit`` 或 ``fix-r(N-1)`` 的 ``commit``）。
+
+    返回 ``None`` 表示「基线缺失（baseline-absent）」——检出整体降级为不可验证，
+    调用方 MUST 直接放行，不得调用 :func:`test_tampering.detect_candidates`。
+    """
+    if phase == "implement":
+        return ((entry.get("phases") or {}).get("implement") or {}).get("phase_enter_head")
+    m = _FIX_PHASE_RE.match(phase)
+    if not m:
+        return None
+    n = int(m.group(1))
+    if n <= 1:
+        return entry.get("implement_commit")
+    prev = (entry.get("phases") or {}).get(f"fix-r{n - 1}") or {}
+    return prev.get("commit")
+
+
+def _test_tampering_ack_path(base: Path, phase: str) -> Path:
+    if phase == "implement":
+        return base / "test-tampering-ack.json"
+    m = _FIX_PHASE_RE.match(phase)
+    return base / f"round-{m.group(1)}.test-tampering-ack.json"
+
+
+def _test_tampering_candidates_path(base: Path, phase: str) -> Path:
+    if phase == "implement":
+        return base / "test-tampering-candidates.json"
+    m = _FIX_PHASE_RE.match(phase)
+    return base / f"round-{m.group(1)}.test-tampering-candidates.json"
+
+
+def _test_tampering_gate_and_finalize(
+    p: _paths.Paths,
+    seq: int,
+    phase: str,
+    base: Path,
+    baseline_ref: str | None,
+    commit: str,
+    parsed: dict,
+    *,
+    done_extra: dict,
+    done_progress_updates: dict,
+    failure_progress_updates: dict,
+    success_result: dict,
+    extra_error_fields: dict | None = None,
+) -> dict:
+    """测试篡改硬门的唯一收尾点：检出 → 申报核验 →（通过则）候选持久化 + 最终装订。
+
+    调用方（``record_implement``/``record_fix``）在完成 commit 存在性/祖先链/
+    复跑校验之后，MUST 改由本函数完成最终 ``_do_phase_exit``，MUST NOT 自行
+    再调用一次（本函数内部按候选是否存在，唯一决定最终 ``status`` 落在
+    ``done``/``failed``/``failed-dirty`` 三者之一，见 spec.md「候选集合非空但未
+    完整申报时拒绝装订」与「通过硬门的候选与申报内容 MUST 进入 review 输入供其
+    审查」两条 Requirement）。
+
+    Args:
+        baseline_ref: 区间起点；``None``/空字符串 = 基线缺失（baseline-absent），
+            检出整体降级为不可验证，按候选为空处理，正常放行。
+        parsed: 已解析的 RESULT 行 dict（读取 ``test_tampering_ack`` 字段）。
+        done_extra / done_progress_updates: 候选为空或候选被完整申报覆盖时，
+            最终 ``status="done"`` 装订所用的 extra/progress_updates（与调用方
+            此前直接调用 ``_do_phase_exit(status="done", ...)`` 时完全相同）。
+        failure_progress_updates: 本硬门任何拒绝分支所用的 progress_updates
+            （implement 用 ``{"status": "failed", ...}``；fix 用
+            ``{"status": "needs-user-decision", ...}``，与调用方既有失败路径一致）。
+        success_result: 候选为空或完整覆盖时应返回给最终调用方的成功 dict
+            （即调用方此前 ``return {"ok": True, ...}`` 的那个 dict，原样透传）。
+    """
+    extras = extra_error_fields or {}
+    if baseline_ref:
+        try:
+            candidates = _test_tampering.detect_candidates(p.repo_root, baseline_ref, commit)
+        except _test_tampering.RangeUnreadableError as exc:
+            _do_phase_exit(
+                p, seq, phase,
+                status="failed",
+                extra={"reason": "test-tampering-range-unreadable", "detail": str(exc)},
+                progress_updates=failure_progress_updates,
+            )
+            return {
+                "ok": False,
+                "seq": seq,
+                "error": "test-tampering-range-unreadable",
+                "detail": str(exc),
+                **extras,
+            }
+    else:
+        candidates = []
+
+    if not candidates:
+        _do_phase_exit(
+            p, seq, phase, status="done", extra=done_extra, progress_updates=done_progress_updates,
+        )
+        return success_result
+
+    ack_value = parsed.get("test_tampering_ack")
+    expected_ack_path = _test_tampering_ack_path(base, phase)
+    declarations = None
+    if ack_value == str(expected_ack_path):
+        declarations = _test_tampering.load_ack_declarations(expected_ack_path)
+
+    uncovered = _test_tampering.uncovered_candidates(candidates, declarations)
+    if uncovered:
+        _do_phase_exit(
+            p, seq, phase,
+            status="failed",
+            extra={"reason": "test-tampering-undeclared", "candidates": uncovered},
+            progress_updates=failure_progress_updates,
+        )
+        return {
+            "ok": False,
+            "seq": seq,
+            "error": "test-tampering-undeclared",
+            "candidates": uncovered,
+            **extras,
+        }
+
+    # 全部覆盖：持久化候选申报（两次独立 I/O：文件写入 → 最终装订状态写入），
+    # 第二步失败尝试补偿（删除已写文件）；补偿也失败则判定 failed-dirty，
+    # 明确允许遗留部分持久化产物（design「候选申报接入 review 输入」）。
+    merged = _test_tampering.merge_candidates_and_declarations(candidates, declarations)
+    candidates_path = _test_tampering_candidates_path(base, phase)
+    try:
+        _focus.write_test_tampering_candidates_json(candidates_path, merged)
+    except OSError as exc:
+        _do_phase_exit(
+            p, seq, phase,
+            status="failed",
+            extra={"reason": "test-tampering-persist-failed", "detail": str(exc)},
+            progress_updates=failure_progress_updates,
+        )
+        return {
+            "ok": False,
+            "seq": seq,
+            "error": "test-tampering-persist-failed",
+            "detail": str(exc),
+            **extras,
+        }
+
+    full_extra = dict(done_extra)
+    full_extra["test_tampering_candidates_written"] = True
+    full_extra["test_tampering_candidates_count"] = len(merged)
+    try:
+        _do_phase_exit(
+            p, seq, phase, status="done", extra=full_extra, progress_updates=done_progress_updates,
+        )
+    except Exception as exc:  # noqa: BLE001 - 第二步（状态标记写入）失败，尝试补偿第一步
+        try:
+            candidates_path.unlink()
+            compensated = True
+        except OSError:
+            compensated = False
+        if compensated:
+            _do_phase_exit(
+                p, seq, phase,
+                status="failed",
+                extra={"reason": "test-tampering-persist-failed", "detail": str(exc)},
+                progress_updates=failure_progress_updates,
+            )
+            return {
+                "ok": False,
+                "seq": seq,
+                "error": "test-tampering-persist-failed",
+                "detail": str(exc),
+                **extras,
+            }
+        _do_phase_exit(
+            p, seq, phase,
+            status="failed-dirty",
+            extra={
+                "reason": "test-tampering-persist-compensation-failed",
+                "detail": str(exc),
+                "leftover_candidates_path": str(candidates_path),
+            },
+            progress_updates=failure_progress_updates,
+        )
+        return {
+            "ok": False,
+            "seq": seq,
+            "error": "test-tampering-persist-compensation-failed",
+            "leftover_candidates_path": str(candidates_path),
+            **extras,
+        }
+    return success_result
+
+
 def record_implement(
     p: _paths.Paths,
     seq: int,
@@ -1975,28 +2219,31 @@ def record_implement(
                 "rerun_tail": rerun_tail,
             }
 
-    _do_phase_exit(
-        p, seq, "implement",
-        status="done",
-        extra={
+    # 测试篡改确定性检出硬门（change coder-test-tampering-gate）：装订前对本轮
+    # phase 区间做检出 + 申报核验，通过后由本函数完成最终装订（唯一收尾点）。
+    baseline_ref = _test_tampering_baseline_ref(entry, "implement")
+    return _test_tampering_gate_and_finalize(
+        p, seq, "implement", base, baseline_ref, commit, parsed,
+        done_extra={
             "commit": commit,
             "tasks": tasks,
             "tests": tests,
             "summary": summary_path,
             "tests_verified": tests_verified,
         },
-        progress_updates={"status": "reviewing", "implement_commit": commit},
+        done_progress_updates={"status": "reviewing", "implement_commit": commit},
+        failure_progress_updates={"status": "failed", "reason": "test-tampering-undeclared"},
+        success_result={
+            "ok": True,
+            "seq": seq,
+            "change_id": change_id,
+            "commit": commit,
+            "tasks": tasks,
+            "tests": tests,
+            "summary": summary_path,
+            "tests_verified": tests_verified,
+        },
     )
-    return {
-        "ok": True,
-        "seq": seq,
-        "change_id": change_id,
-        "commit": commit,
-        "tasks": tasks,
-        "tests": tests,
-        "summary": summary_path,
-        "tests_verified": tests_verified,
-    }
 
 
 def record_fix(
@@ -2019,6 +2266,7 @@ def record_fix(
     state = _state.read_state(p.state_json)
     entry = _get_entry(state, seq)
     change_id = entry["change_id"]
+    base = Path(entry.get("base") or _paths.base_for(p, seq, change_id))
 
     parsed, missing_keys = _parse_and_validate_result_line(result_line, "fix")
     if parsed is None:
@@ -2159,10 +2407,12 @@ def record_fix(
                 "rerun_tail": rerun_tail,
             }
 
-    _do_phase_exit(
-        p, seq, phase,
-        status="done",
-        extra={
+    # 测试篡改确定性检出硬门（change coder-test-tampering-gate）：区间起点复用
+    # 上一 phase 已落盘的 commit（implement_commit 或前一轮 fix-r(N-1) 的 commit）。
+    baseline_ref = _test_tampering_baseline_ref(entry, phase)
+    return _test_tampering_gate_and_finalize(
+        p, seq, phase, base, baseline_ref, commit, parsed,
+        done_extra={
             "commit": commit,
             "fixed": fixed,
             "tests": tests,
@@ -2172,19 +2422,24 @@ def record_fix(
             "notes": parsed.get("notes", ""),
             "tests_verified": tests_verified,
         },
-        progress_updates={"status": "in-fix-loop"},
+        done_progress_updates={"status": "in-fix-loop"},
+        failure_progress_updates={
+            "status": "needs-user-decision",
+            "reason": f"test-tampering-undeclared-r{round_n}",
+        },
+        success_result={
+            "ok": True,
+            "seq": seq,
+            "round": round_n,
+            "change_id": change_id,
+            "commit": commit,
+            "fixed": fixed,
+            "tests": tests,
+            "summary": summary_path,
+            "tests_verified": tests_verified,
+        },
+        extra_error_fields={"round": round_n},
     )
-    return {
-        "ok": True,
-        "seq": seq,
-        "round": round_n,
-        "change_id": change_id,
-        "commit": commit,
-        "fixed": fixed,
-        "tests": tests,
-        "summary": summary_path,
-        "tests_verified": tests_verified,
-    }
 
 
 # ============================================================

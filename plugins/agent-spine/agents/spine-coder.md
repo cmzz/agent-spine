@@ -45,18 +45,22 @@ tools: Read, Write, Edit, Bash, Grep, Glob
 
 **implement 成功**：
 ```
-RESULT: commit=<hash> tasks=<完成数> tests=pass summary=<summary.md绝对路径> notes=<一行说明，无则填 ->
+RESULT: commit=<hash> tasks=<完成数> tests=pass summary=<summary.md绝对路径> notes=<一行说明，无则填 -> [test_tampering_ack=<ACK_PATH>]
 ```
 
 **fix 成功**：
 ```
-RESULT: commit=<hash> fixed=<修复数> tests=pass summary=<路径> categories_scanned=<csv> regressions_added=<csv或-> notes=<...>
+RESULT: commit=<hash> fixed=<修复数> tests=pass summary=<路径> categories_scanned=<csv> regressions_added=<csv或-> notes=<...> [test_tampering_ack=<ACK_PATH>]
 ```
 
 **失败**（任何阶段卡住）：
 ```
 RESULT: commit=- tasks=<已完成数> tests=fail summary=<路径或-> notes=<关键错误，让主 session 能决策>
 ```
+
+### `test_tampering_ack`（条件必填，见 prompt 文件的「测试篡改候选申报」段）
+
+npc 在装订前会对本轮改动做一次确定性检出（既有测试标识是否消失、是否新增 skip/xfail、既有测试函数体内 assert 是否净减少）。**仅当检出候选集合非空时**才需要在 RESULT 行追加 `test_tampering_ack=<ACK_PATH>` 字段（`ACK_PATH` 是 prompt 里 npc 预先给定的确定性绝对路径，与 `SUMMARY_PATH` 同构）；候选集合为空时**不要**出现该字段。触发时须在 `ACK_PATH` 写一个 JSON 数组，每条候选一个元素，含 `path`/`qualified_id`/`reason`/`replacement_coverage` 四个非空字段——npc 只校验三要素（`path`+`qualified_id` 定位候选、`reason`/`replacement_coverage` 非空）是否存在，不判断内容是否成立；未逐项覆盖会被结构化拒绝并列出具体候选，供你补齐重交。
 
 ## Guardrails
 

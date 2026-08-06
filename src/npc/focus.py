@@ -95,6 +95,133 @@ def write_fixed_history_json(base: Path, items: list[dict]) -> Path:
     return target
 
 
+# ============================================================
+# 测试篡改候选申报持久化 → focus 渲染注入（change coder-test-tampering-gate）
+#
+# 复用本模块既有的「阶段产出持久化 → focus 渲染时读取注入」机制（与
+# write_fixed_history_json/extract_fixed_history/render_fixed_history_section
+# 三者协作同构），MUST NOT 新造一套并行的存储或传输通道（design「候选申报接入
+# review 输入」）。
+# ============================================================
+
+_TEST_TAMPERING_REQUIRED_FIELDS = ("path", "qualified_id", "signals", "reason", "replacement_coverage")
+
+
+class TestTamperingHistoryError(Exception):
+    """标记为 true 但候选申报文件缺失/损坏/不满足 schema——"预期存在的历史证据丢失"。
+
+    区别于「标记不存在/false」的合法缺失；``focus.py::render`` 捕获后 MUST
+    fail-closed 中止渲染，MUST NOT 静默跳过或只渲染部分候选。
+    """
+
+
+def write_test_tampering_candidates_json(candidates_path: Path, items: list[dict]) -> Path:
+    """把规范化候选（path/qualified_id/signals/reason/replacement_coverage）写入
+    ``candidates_path``（``<base>/test-tampering-candidates.json`` 或
+    ``<base>/round-{N}.test-tampering-candidates.json``）。返回路径。"""
+    candidates_path.parent.mkdir(parents=True, exist_ok=True)
+    candidates_path.write_text(
+        json.dumps(items, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return candidates_path
+
+
+def _test_tampering_candidates_path_for_phase(base: Path, phase_name: str) -> Path:
+    if phase_name == "implement":
+        return base / "test-tampering-candidates.json"
+    m = re.match(r"^fix-r(\d+)$", phase_name)
+    if not m:
+        raise TestTamperingHistoryError(f"未知 phase 名：{phase_name!r}")
+    return base / f"round-{m.group(1)}.test-tampering-candidates.json"
+
+
+def _validate_test_tampering_items(data: object, expected_count: object) -> list[dict]:
+    if not isinstance(data, list):
+        raise TestTamperingHistoryError("候选申报文件内容不是数组")
+    if not isinstance(expected_count, int) or len(data) != expected_count:
+        raise TestTamperingHistoryError(
+            f"候选申报数组长度（{len(data) if isinstance(data, list) else '?'}）"
+            f"与 test_tampering_candidates_count（{expected_count!r}）不一致"
+        )
+    for item in data:
+        if not isinstance(item, dict):
+            raise TestTamperingHistoryError("候选申报数组元素不是 object")
+        for field in _TEST_TAMPERING_REQUIRED_FIELDS:
+            if field not in item:
+                raise TestTamperingHistoryError(f"候选申报缺字段：{field}")
+            val = item[field]
+            if field == "signals":
+                if not isinstance(val, list) or not val:
+                    raise TestTamperingHistoryError("候选申报 signals 字段必须是非空数组")
+            else:
+                if not isinstance(val, str) or not val.strip():
+                    raise TestTamperingHistoryError(f"候选申报字段 {field} 必须是非空字符串")
+    return data
+
+
+def extract_test_tampering_declarations(base: Path, round_n: int, phase_flags: dict[str, dict]) -> list[dict]:
+    """依据 ``phase_flags`` 中各 phase 的 ``test_tampering_candidates_written`` 标记，
+    读取并合并本轮可见范围内全部已成功装订的候选申报。
+
+    - 标记不存在/false：该轮候选集合为空，跳过，不读取对应文件（合法缺失）。
+    - 标记为 true：文件预期存在且须满足 schema；文件缺失/非法 JSON/结构不满足
+      schema（非数组、字段缺失或为空、数组长度与 ``test_tampering_candidates_count``
+      不一致）——均视为"预期存在的历史证据丢失"，抛出 :class:`TestTamperingHistoryError`。
+
+    ``phase_flags``：round 0 传 ``{"implement": entry["phases"].get("implement", {})}``；
+    round N(>=1) 传 ``{"implement": ..., "fix-r1": ..., ..., "fix-rN": ...}``（均取自
+    ``render()`` 已读取的同一 run 状态条目，不新增状态读取通道）。
+    """
+    out: list[dict] = []
+    for phase_name in sorted(
+        phase_flags.keys(), key=lambda k: (0, 0) if k == "implement" else (1, int(re.match(r"fix-r(\d+)", k).group(1)))
+    ):
+        flags = phase_flags.get(phase_name) or {}
+        if not flags.get("test_tampering_candidates_written"):
+            continue
+        candidates_path = _test_tampering_candidates_path_for_phase(base, phase_name)
+        try:
+            text = candidates_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise TestTamperingHistoryError(
+                f"phase={phase_name} 标记 test_tampering_candidates_written=true，"
+                f"但候选申报文件不存在或不可读：{candidates_path}"
+            ) from exc
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise TestTamperingHistoryError(
+                f"phase={phase_name} 候选申报文件不是合法 JSON：{candidates_path}"
+            ) from exc
+        validated = _validate_test_tampering_items(data, flags.get("test_tampering_candidates_count"))
+        out.extend(validated)
+    return out
+
+
+def render_test_tampering_section(items: list[dict]) -> str:
+    """渲染候选申报段落（focus.md 注入用）。空列表返回 ""。"""
+    if not items:
+        return ""
+    lines = [
+        "## Test Tampering Candidates (npc 确定性检出，供你评审申报是否成立)",
+        "",
+        "以下候选由 npc 确定性检出（测试标识消失 / 新增 skip-xfail / assert 净减少），"
+        "coder 已针对每条提交申报（reason/replacement_coverage）。npc 只校验三要素是否存在，"
+        "不判断其内容是否成立——请依据反 stub / 反删测判据评估申报的合理性。",
+        "",
+    ]
+    for it in items:
+        signals = ", ".join(it.get("signals") or [])
+        lines.append(
+            f"- `{it.get('path')}::{it.get('qualified_id')}` [{signals}]\n"
+            f"  - reason: {it.get('reason')}\n"
+            f"  - replacement_coverage: {it.get('replacement_coverage')}"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
 REVIEW_HEADING_PATTERNS = [
     "评审重点",
     "威胁模型",
@@ -219,6 +346,7 @@ def _output_requirements_block(authority_disclaimer: bool = True) -> str:
   - in_scope=true 表示与本 change diff 直接相关；diff 之外的既有问题或越界建议必须 in_scope=false，不计入 blocking。
   - {SPEC_ATTRIBUTION_ENUM_SEMANTICS}{disclaimer_line}
 - 反 stub / 反删测判据：{STUB_AND_TEST_TAMPERING_BLOCKING}
+- 若本次 focus 文本含 "Test Tampering Candidates" 段落：这些候选由 npc 确定性检出，coder 已逐条提交申报（reason/replacement_coverage），npc 只校验三要素是否存在、不判断内容是否成立；你可依据上述反 stub / 反删测判据评估每条申报的合理性，判定不成立的可计入 blocking finding——但系统不保证、也不要求你必须逐项裁决。
 - 不要返回 markdown 包裹、不要返回散文、不要返回额外字段。"""
 
 
@@ -251,7 +379,8 @@ def _adversarial_round_0_template(change_id: str) -> str:
 """
 
 
-def _round_0_template(change_id: str, project_context: str) -> str:
+def _round_0_template(change_id: str, project_context: str, test_tampering_md: str = "") -> str:
+    tampering_block = f"\n{test_tampering_md}" if test_tampering_md else ""
     return f"""本次审查的是 OpenSpec change `{change_id}` 的代码 diff。
 请先在仓库内运行：
     git --no-pager diff HEAD~1..HEAD
@@ -266,6 +395,7 @@ def _round_0_template(change_id: str, project_context: str) -> str:
 - 项目根 CLAUDE.md（验收规范与提交约束）
 
 {project_context}
+{tampering_block}
 
 审查重点（按重要性排序）：
 1. 实现是否完整覆盖 proposal 中所列 requirements，以及 tasks.md 中所列 task
@@ -284,8 +414,10 @@ def _round_n_template(
     implement_commit: str,
     project_context: str,
     fixed_history_md: str = "",
+    test_tampering_md: str = "",
 ) -> str:
     history_block = f"\n{fixed_history_md}" if fixed_history_md else ""
+    tampering_block = f"\n{test_tampering_md}" if test_tampering_md else ""
     return f"""本次审查的是 OpenSpec change `{change_id}` 的代码 diff（base = {implement_commit}~1）。
 这是第 {round_n} 轮 re-review，前 {round_n} 轮 review-fix 历史与已修复 findings 见 $LOG_BASE/change.md。
 请先在仓库内运行：
@@ -303,6 +435,7 @@ def _round_n_template(
 
 {project_context}
 {history_block}
+{tampering_block}
 
 审查重点：
 1. 上轮 findings 是否被 Fixer 真正修复（含同类问题是否扫描完毕，避免「打地鼠」）；对照 fix.summary.md 的 Locations Scanned 段，验证 Fixer 是否真的去看了那些位置
@@ -315,6 +448,15 @@ def _round_n_template(
 
 {_output_requirements_block()}
 """
+
+
+def _test_tampering_phase_flags(entry: dict, round_n: int) -> dict[str, dict]:
+    """round 0 可见范围仅 ``implement``；round N(>=1) 为 ``implement`` + ``fix-r1..fix-rN``。"""
+    phases = entry.get("phases") or {}
+    flags: dict[str, dict] = {"implement": phases.get("implement") or {}}
+    for n in range(1, round_n + 1):
+        flags[f"fix-r{n}"] = phases.get(f"fix-r{n}") or {}
+    return flags
 
 
 def render(args: argparse.Namespace) -> None:
@@ -343,8 +485,37 @@ def render(args: argparse.Namespace) -> None:
     round_n = args.round_n
     fixed_count = 0
     fixed_json_path: str | None = None
+    tampering_md = ""
+    tampering_count = 0
+
+    # 从 state 取 entry（round 0 与 round N 均需要，供候选申报读取）。
+    from .state import read_state as _read_state
+
+    entry = None
+    base: Path | None = None
+    try:
+        state = _read_state(p.state_json)
+        progress = state.get("progress") or []
+        entry = next((e for e in progress if e.get("change_id") == args.change_id), None)
+        if entry is not None:
+            base = Path(entry.get("base") or _paths.base_for(p, entry["seq"], args.change_id))
+    except (FileNotFoundError, OSError):
+        entry = None
+
+    if entry is not None and base is not None:
+        try:
+            items = extract_test_tampering_declarations(
+                base, round_n, _test_tampering_phase_flags(entry, round_n)
+            )
+        except TestTamperingHistoryError as e:
+            _io.emit_error("test-tampering-history-missing", str(e), exit_code=3)
+            return
+        tampering_count = len(items)
+        if items:
+            tampering_md = render_test_tampering_section(items)
+
     if round_n == 0:
-        text = _round_0_template(args.change_id, ctx)
+        text = _round_0_template(args.change_id, ctx, test_tampering_md=tampering_md)
     else:
         if not args.implement_commit:
             _io.emit_error(
@@ -353,27 +524,22 @@ def render(args: argparse.Namespace) -> None:
                 exit_code=2,
             )
             return
-        # 从 state 取 base 以便读 fix.summary.md
-        from .state import read_state as _read_state
 
         history_md = ""
-        try:
-            state = _read_state(p.state_json)
-            progress = state.get("progress") or []
-            entry = next((e for e in progress if e.get("change_id") == args.change_id), None)
-            if entry is not None:
-                base = Path(entry.get("base") or _paths.base_for(p, entry["seq"], args.change_id))
-                items = extract_fixed_history(base, round_n)
-                fixed_count = len(items)
-                if items:
-                    history_md = render_fixed_history_section(items)
-                    fixed_json_path = str(write_fixed_history_json(base, items))
-        except (FileNotFoundError, OSError):
-            # state 缺失或读取失败：focus 仍可渲染，只是不注入历史
-            pass
+        if entry is not None and base is not None:
+            items = extract_fixed_history(base, round_n)
+            fixed_count = len(items)
+            if items:
+                history_md = render_fixed_history_section(items)
+                fixed_json_path = str(write_fixed_history_json(base, items))
 
         text = _round_n_template(
-            args.change_id, round_n, args.implement_commit, ctx, fixed_history_md=history_md
+            args.change_id,
+            round_n,
+            args.implement_commit,
+            ctx,
+            fixed_history_md=history_md,
+            test_tampering_md=tampering_md,
         )
 
     output.write_text(text, encoding="utf-8")
@@ -385,5 +551,6 @@ def render(args: argparse.Namespace) -> None:
             "project_context_source": source,
             "fixed_history_items": fixed_count,
             "fixed_history_json": fixed_json_path,
+            "test_tampering_candidates": tampering_count,
         }
     )

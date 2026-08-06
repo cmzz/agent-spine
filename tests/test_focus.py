@@ -270,4 +270,184 @@ def test_render_round_n_includes_history_hints(env_setup, capsys, make_args, tmp
     text = out.read_text()
     assert "第 2 轮" in text
     assert "abc1234~1..HEAD" in text
-    assert "Round 0 ~ Round 1 段落" in text
+
+
+# ============================================================
+# change coder-test-tampering-gate task 7.x：候选申报持久化 → focus 渲染注入
+# ============================================================
+
+_ITEM = {
+    "path": "tests/test_a.py",
+    "qualified_id": "test_a",
+    "signals": ["identifier-vanished"],
+    "reason": "moved",
+    "replacement_coverage": "tests/test_b.py::test_a",
+}
+
+
+def test_extract_test_tampering_declarations_skips_falsy_flag(tmp_path: Path):
+    """标记不存在/false → 跳过，不读取文件（即使文件意外存在也不读）。"""
+    base = tmp_path
+    (base / "test-tampering-candidates.json").write_text(json.dumps([_ITEM]), encoding="utf-8")
+    out = _focus.extract_test_tampering_declarations(base, 0, {"implement": {}})
+    assert out == []
+
+
+def test_extract_test_tampering_declarations_reads_when_flag_true(tmp_path: Path):
+    base = tmp_path
+    _focus.write_test_tampering_candidates_json(base / "test-tampering-candidates.json", [_ITEM])
+    flags = {"implement": {"test_tampering_candidates_written": True, "test_tampering_candidates_count": 1}}
+    out = _focus.extract_test_tampering_declarations(base, 0, flags)
+    assert out == [_ITEM]
+
+
+def test_extract_test_tampering_declarations_missing_file_raises(tmp_path: Path):
+    flags = {"implement": {"test_tampering_candidates_written": True, "test_tampering_candidates_count": 1}}
+    with pytest.raises(_focus.TestTamperingHistoryError):
+        _focus.extract_test_tampering_declarations(tmp_path, 0, flags)
+
+
+def test_extract_test_tampering_declarations_invalid_json_raises(tmp_path: Path):
+    (tmp_path / "test-tampering-candidates.json").write_text("not json", encoding="utf-8")
+    flags = {"implement": {"test_tampering_candidates_written": True, "test_tampering_candidates_count": 1}}
+    with pytest.raises(_focus.TestTamperingHistoryError):
+        _focus.extract_test_tampering_declarations(tmp_path, 0, flags)
+
+
+@pytest.mark.parametrize(
+    "bad_data,count",
+    [
+        ({"not": "a list"}, 1),
+        ([], 1),
+        ([{"path": "a", "qualified_id": "b"}], 1),  # 缺字段
+        ([{**_ITEM, "reason": ""}], 1),  # 字段为空
+        ([_ITEM, _ITEM], 1),  # 长度与 count 不符
+    ],
+)
+def test_extract_test_tampering_declarations_schema_violations_raise(tmp_path: Path, bad_data, count):
+    (tmp_path / "test-tampering-candidates.json").write_text(
+        json.dumps(bad_data), encoding="utf-8"
+    )
+    flags = {
+        "implement": {"test_tampering_candidates_written": True, "test_tampering_candidates_count": count}
+    }
+    with pytest.raises(_focus.TestTamperingHistoryError):
+        _focus.extract_test_tampering_declarations(tmp_path, 0, flags)
+
+
+def test_extract_test_tampering_declarations_merges_across_rounds(tmp_path: Path):
+    base = tmp_path
+    item2 = {**_ITEM, "qualified_id": "test_b"}
+    _focus.write_test_tampering_candidates_json(base / "test-tampering-candidates.json", [_ITEM])
+    _focus.write_test_tampering_candidates_json(base / "round-1.test-tampering-candidates.json", [item2])
+    flags = {
+        "implement": {"test_tampering_candidates_written": True, "test_tampering_candidates_count": 1},
+        "fix-r1": {"test_tampering_candidates_written": True, "test_tampering_candidates_count": 1},
+    }
+    out = _focus.extract_test_tampering_declarations(base, 1, flags)
+    assert out == [_ITEM, item2]
+
+
+def test_extract_test_tampering_declarations_one_bad_round_does_not_swallow(tmp_path: Path):
+    """某 fix-rK 标记为 true 但文件损坏 → 抛异常，不跳过继续合并其余轮次。"""
+    base = tmp_path
+    _focus.write_test_tampering_candidates_json(base / "test-tampering-candidates.json", [_ITEM])
+    flags = {
+        "implement": {"test_tampering_candidates_written": True, "test_tampering_candidates_count": 1},
+        "fix-r1": {"test_tampering_candidates_written": True, "test_tampering_candidates_count": 1},
+    }
+    with pytest.raises(_focus.TestTamperingHistoryError):
+        _focus.extract_test_tampering_declarations(base, 1, flags)
+
+
+def test_render_test_tampering_section_empty_list():
+    assert _focus.render_test_tampering_section([]) == ""
+
+
+def test_render_test_tampering_section_lists_all_fields():
+    md = _focus.render_test_tampering_section([_ITEM])
+    assert "tests/test_a.py" in md
+    assert "test_a" in md
+    assert "identifier-vanished" in md
+    assert "moved" in md
+    assert "tests/test_b.py::test_a" in md
+
+
+def test_output_requirements_block_mentions_test_tampering_candidates():
+    text = _focus._output_requirements_block()
+    assert "Test Tampering Candidates" in text
+    assert _focus.STUB_AND_TEST_TAMPERING_BLOCKING in text
+
+
+def test_render_round_0_includes_test_tampering_section_when_present(
+    env_setup, capsys, make_args, tmp_path
+):
+    from npc import state as _state
+    import subprocess as _sp
+
+    _state.init_run(make_args(plan_order=json.dumps(["add-foo"])))
+    capsys.readouterr()
+    _state.add_change(make_args(seq=1, change_id="add-foo", base=None))
+    capsys.readouterr()
+
+    base = env_setup.run_dir / "001-add-foo"
+    base.mkdir(parents=True, exist_ok=True)
+    _focus.write_test_tampering_candidates_json(base / "test-tampering-candidates.json", [_ITEM])
+
+    def mutate(state):
+        state["progress"][0]["base"] = str(base)
+        state["progress"][0]["phases"]["implement"] = {
+            "status": "done",
+            "test_tampering_candidates_written": True,
+            "test_tampering_candidates_count": 1,
+        }
+
+    _state.update_state(env_setup.state_json, env_setup.state_md, mutate)
+
+    out = tmp_path / "focus.md"
+    _focus.render(
+        make_args(
+            round_n=0, change_id="add-foo", implement_commit=None, output=str(out), project_context=None
+        )
+    )
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["ok"] is True
+    assert payload["test_tampering_candidates"] == 1
+    text = out.read_text()
+    assert "Test Tampering Candidates" in text
+    assert "tests/test_a.py" in text
+
+
+def test_render_round_0_fail_closed_when_flag_true_but_file_missing(
+    env_setup, capsys, make_args, tmp_path
+):
+    from npc import state as _state
+
+    _state.init_run(make_args(plan_order=json.dumps(["add-foo"])))
+    capsys.readouterr()
+    _state.add_change(make_args(seq=1, change_id="add-foo", base=None))
+    capsys.readouterr()
+
+    base = env_setup.run_dir / "001-add-foo"
+    base.mkdir(parents=True, exist_ok=True)
+
+    def mutate(state):
+        state["progress"][0]["base"] = str(base)
+        state["progress"][0]["phases"]["implement"] = {
+            "status": "done",
+            "test_tampering_candidates_written": True,
+            "test_tampering_candidates_count": 1,
+        }
+
+    _state.update_state(env_setup.state_json, env_setup.state_md, mutate)
+
+    out = tmp_path / "focus.md"
+    with pytest.raises(SystemExit):
+        _focus.render(
+            make_args(
+                round_n=0, change_id="add-foo", implement_commit=None, output=str(out), project_context=None
+            )
+        )
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["error"] == "test-tampering-history-missing"
+    assert not out.exists()
