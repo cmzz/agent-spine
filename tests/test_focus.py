@@ -351,6 +351,16 @@ def test_extract_test_tampering_declarations_invalid_utf8_raises(tmp_path: Path)
         ([{"path": "a", "qualified_id": "b"}], 1),  # 缺字段
         ([{**_ITEM, "reason": ""}], 1),  # 字段为空
         ([_ITEM, _ITEM], 1),  # 长度与 count 不符
+        # F1（round-4 fix，error-handling）：`\ud800` 一类转义序列会被 json.loads
+        # 解析为语法合法、但无法编码为 UTF-8 的孤立代理项字符串——此前的 schema
+        # 校验只检查"是否非空字符串"，会放行这类值，随后在 focus 渲染/持久化
+        # 边界才以未结构化的 UnicodeEncodeError 崩溃。以下逐字段覆盖，均须在
+        # schema 校验阶段即被拒绝。
+        ([{**_ITEM, "reason": "\ud800"}], 1),
+        ([{**_ITEM, "replacement_coverage": "\ud800"}], 1),
+        ([{**_ITEM, "path": "tests/test_\ud800.py"}], 1),
+        ([{**_ITEM, "qualified_id": "test_\ud800"}], 1),
+        ([{**_ITEM, "signals": ["identifier-\ud800vanished"]}], 1),
     ],
 )
 def test_extract_test_tampering_declarations_schema_violations_raise(tmp_path: Path, bad_data, count):
@@ -444,6 +454,17 @@ def test_sanitize_declared_text_truncates_overlong_input():
     raw = "x" * 10_000
     out = _focus._sanitize_declared_text(raw)
     assert len(out) <= _focus._DECLARED_TEXT_MAX_LEN
+
+
+def test_sanitize_declared_text_escapes_lone_surrogate_belt_and_suspenders():
+    """F1（round-4 fix，error-handling，belt-and-suspenders）：正常路径下含孤立
+    代理项的申报文本应已在更早的结构化校验阶段被拒绝，不会流到这里；本用例
+    直接单测这道兜底本身——即使孤立代理项意外流入，输出也必须可被
+    ``str.encode("utf-8")`` 严格编码，不再触发 UnicodeEncodeError。"""
+    raw = "prefix\ud800suffix"
+    out = _focus._sanitize_declared_text(raw)
+    out.encode("utf-8")  # 不应抛出 UnicodeEncodeError
+    assert "prefix" in out and "suffix" in out
 
 
 def test_render_test_tampering_section_prompt_injection_stays_in_data_block():
@@ -652,6 +673,58 @@ def test_render_round_0_fail_closed_when_candidates_file_invalid_utf8(
     base = env_setup.run_dir / "001-add-foo"
     base.mkdir(parents=True, exist_ok=True)
     (base / "test-tampering-candidates.json").write_bytes(b"\xff\xfe corrupted \x80\x81")
+
+    def mutate(state):
+        state["progress"][0]["base"] = str(base)
+        state["progress"][0]["phases"]["implement"] = {
+            "status": "done",
+            "test_tampering_candidates_written": True,
+            "test_tampering_candidates_count": 1,
+        }
+
+    _state.update_state(env_setup.state_json, env_setup.state_md, mutate)
+
+    out = tmp_path / "focus.md"
+    with pytest.raises(SystemExit):
+        _focus.render(
+            make_args(
+                round_n=0, change_id="add-foo", implement_commit=None, output=str(out), project_context=None
+            )
+        )
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["error"] == "test-tampering-history-missing"
+    assert not out.exists()
+
+
+def test_render_round_0_fail_closed_when_candidates_file_has_lone_surrogate(
+    env_setup, capsys, make_args, tmp_path
+):
+    """F1（round-4 fix，error-handling）端到端回归：候选历史文件标记为已写入，
+    内容是合法 JSON，但 ``reason`` 字段含孤立代理项码位（``\\ud800`` 转义序列，
+    模拟历史/被直接编辑的候选文件——不经过本轮已加固的 ACK 声明校验）。修复前，
+    schema 校验只检查非空字符串会放行该值，随后在 ``render()`` 的
+    ``output.write_text(..., encoding="utf-8")`` 才以未结构化的
+    ``UnicodeEncodeError`` 崩溃退出（进程崩溃、不产生结构化 emit_error 输出）；
+    修复后 MUST 在 ``_validate_test_tampering_items`` 结构化校验阶段即拒绝，走
+    既有 ``test-tampering-history-missing`` fail-closed 路径：SystemExit +
+    结构化 error payload + 不产生 focus.md 输出文件。"""
+    from npc import state as _state
+
+    _state.init_run(make_args(plan_order=json.dumps(["add-foo"])))
+    capsys.readouterr()
+    _state.add_change(make_args(seq=1, change_id="add-foo", base=None))
+    capsys.readouterr()
+
+    base = env_setup.run_dir / "001-add-foo"
+    base.mkdir(parents=True, exist_ok=True)
+    # 手工写入合法 JSON（含真实的孤立代理项字面转义），绕开
+    # write_test_tampering_candidates_json（模拟历史版本产物/直接编辑）。
+    raw = (
+        '[{"path": "tests/test_a.py", "qualified_id": "test_a", '
+        '"signals": ["identifier-vanished"], "reason": "\\ud800", '
+        '"replacement_coverage": "ok"}]'
+    )
+    (base / "test-tampering-candidates.json").write_text(raw, encoding="utf-8")
 
     def mutate(state):
         state["progress"][0]["base"] = str(base)

@@ -1889,23 +1889,42 @@ def _parse_and_validate_result_line(
 _FIX_PHASE_RE = re.compile(r"^fix-r(\d+)$")
 
 
-def _test_tampering_baseline_ref(entry: dict, phase: str) -> str | None:
+def _test_tampering_baseline_ref(entry: dict, phase: str) -> tuple[str | None, bool]:
     """本轮 phase 区间起点：``implement`` 用 ``phase_enter_head``；``fix-rN`` 用上一
     phase 已落盘的 commit（``implement_commit`` 或 ``fix-r(N-1)`` 的 ``commit``）。
 
-    返回 ``None`` 表示「基线缺失（baseline-absent）」——检出整体降级为不可验证，
-    调用方 MUST 直接放行，不得调用 :func:`test_tampering.detect_candidates`。
+    返回 ``(baseline_ref, baseline_absent_degrade_allowed)``（F2，round-4 fix，
+    security）：
+
+    - ``baseline_ref`` 非空：区间起点存在，正常检出。
+    - ``baseline_ref`` 为 ``None`` 且 ``baseline_absent_degrade_allowed=True``：
+      design.md「commit 区间不可读取时的门禁行为」一节明确的**唯一**允许降级放行
+      的「基线缺失（baseline-absent）」情形——``implement`` phase 的
+      ``phase_enter_head`` 因捕获失败（如非 git 环境）而为空。此时压根没有区间
+      起点，判定无从谈起，调用方 MUST 直接放行，不得调用
+      :func:`test_tampering.detect_candidates`。
+    - ``baseline_ref`` 为 ``None`` 且 ``baseline_absent_degrade_allowed=False``：
+      ``fix-rN`` 缺少上一 phase 已成功装订的 commit（``implement_commit`` 或
+      ``fix-r(N-1).commit``）——这不是"起点根本不存在"，而是"起点本应由上一
+      phase 成功装订时写入却读不到"（该字段只在对应轮次 ``status="done"`` 时
+      才写入，正常流程下 fix-rN 能被进入必然意味着上一 phase 已成功装订）。
+      design.md 明确"这是本 change 唯一允许降级后放行的失败路径"，特指
+      ``implement`` 一侧；此情形因此归类为「判定失败（analysis-failed）」，
+      调用方 MUST fail-closed 拒绝装订，MUST NOT 当作候选为空处理——否则
+      前序状态缺失或不完整时，fix 中的删测无需扫描或 ACK 即可装订，硬门被
+      静默绕过。
     """
     if phase == "implement":
-        return ((entry.get("phases") or {}).get("implement") or {}).get("phase_enter_head")
+        ref = ((entry.get("phases") or {}).get("implement") or {}).get("phase_enter_head")
+        return ref, True
     m = _FIX_PHASE_RE.match(phase)
     if not m:
-        return None
+        return None, False
     n = int(m.group(1))
     if n <= 1:
-        return entry.get("implement_commit")
+        return entry.get("implement_commit"), False
     prev = (entry.get("phases") or {}).get(f"fix-r{n - 1}") or {}
-    return prev.get("commit")
+    return prev.get("commit"), False
 
 
 def _test_tampering_ack_path(base: Path, phase: str) -> Path:
@@ -1931,6 +1950,7 @@ def _test_tampering_gate_and_finalize(
     commit: str,
     parsed: dict,
     *,
+    baseline_absent_degrade_allowed: bool = False,
     done_extra: dict,
     done_progress_updates: dict,
     failure_progress_updates: dict,
@@ -1947,8 +1967,17 @@ def _test_tampering_gate_and_finalize(
     审查」两条 Requirement）。
 
     Args:
-        baseline_ref: 区间起点；``None``/空字符串 = 基线缺失（baseline-absent），
-            检出整体降级为不可验证，按候选为空处理，正常放行。
+        baseline_ref: 区间起点；``None``/空字符串 且 ``baseline_absent_degrade_allowed``
+            为真时 = 基线缺失（baseline-absent），检出整体降级为不可验证，按候选
+            为空处理，正常放行（并在装订记录里留下可观察痕迹，见下）。
+        baseline_absent_degrade_allowed（F2，round-4 fix，security）：仅当调用方
+            （``_test_tampering_baseline_ref``）判定本次 ``baseline_ref`` 为空
+            属于 design.md 认定的**唯一**允许降级放行情形（``implement`` phase
+            的 ``phase_enter_head`` 捕获失败）时才为真。为假时若 ``baseline_ref``
+            仍为空——即 ``fix-rN`` 缺少上一 phase 已成功装订的 commit——属于
+            「判定失败（analysis-failed）」，MUST fail-closed 拒绝装订，MUST NOT
+            当作候选为空处理（否则前序状态缺失或不完整时，fix 中的删测无需扫描
+            或 ACK 即可装订，硬门被静默绕过）。
         parsed: 已解析的 RESULT 行 dict（读取 ``test_tampering_ack`` 字段）。
         done_extra / done_progress_updates: 候选为空或候选被完整申报覆盖时，
             最终 ``status="done"`` 装订所用的 extra/progress_updates（与调用方
@@ -1960,6 +1989,7 @@ def _test_tampering_gate_and_finalize(
             （即调用方此前 ``return {"ok": True, ...}`` 的那个 dict，原样透传）。
     """
     extras = extra_error_fields or {}
+    baseline_absent = False
     if baseline_ref:
         try:
             candidates = _test_tampering.detect_candidates(p.repo_root, baseline_ref, commit)
@@ -1977,12 +2007,37 @@ def _test_tampering_gate_and_finalize(
                 "detail": str(exc),
                 **extras,
             }
-    else:
+    elif baseline_absent_degrade_allowed:
+        # 基线缺失（baseline-absent）：design.md 认定的唯一允许降级放行情形
+        # （implement phase_enter_head 捕获失败）。留下可观察记录
+        # （test_tampering_baseline_absent=True），MUST NOT 无声无息——与既有
+        # `_diff_touches_tests`/`unverifiable` 降级放行先例一致，降级不等于
+        # 静默。
         candidates = []
+        baseline_absent = True
+    else:
+        # 判定失败（analysis-failed）：fix-rN 缺少上一 phase 已成功装订的 commit
+        # ——起点本应存在却读不到，不是「起点根本不存在」。MUST fail-closed，
+        # MUST NOT 当作候选为空处理。
+        _do_phase_exit(
+            p, seq, phase,
+            status="failed",
+            extra={"reason": "test-tampering-baseline-missing"},
+            progress_updates=failure_progress_updates,
+        )
+        return {
+            "ok": False,
+            "seq": seq,
+            "error": "test-tampering-baseline-missing",
+            **extras,
+        }
 
     if not candidates:
+        exit_extra = dict(done_extra)
+        if baseline_absent:
+            exit_extra["test_tampering_baseline_absent"] = True
         _do_phase_exit(
-            p, seq, phase, status="done", extra=done_extra, progress_updates=done_progress_updates,
+            p, seq, phase, status="done", extra=exit_extra, progress_updates=done_progress_updates,
         )
         return success_result
 
@@ -2015,7 +2070,14 @@ def _test_tampering_gate_and_finalize(
     candidates_path = _test_tampering_candidates_path(base, phase)
     try:
         _focus.write_test_tampering_candidates_json(candidates_path, merged)
-    except OSError as exc:
+    except (OSError, UnicodeEncodeError) as exc:
+        # F1（round-4 fix，error-handling，belt-and-suspenders）：不可编码内容
+        # （如孤立代理项码位）理论上已在声明校验阶段
+        # （test_tampering.py::_verified_declaration_map）被拒绝、且
+        # write_test_tampering_candidates_json 本身已改用 ensure_ascii=True
+        # 使写盘对任意字符串恒定可编码；这里仍显式捕获 UnicodeEncodeError 作为
+        # 最后一道防线，映射到既有的 test-tampering-persist-failed 结构化失败
+        # 路径，MUST NOT 让编码异常以未捕获 traceback 逃逸。
         _do_phase_exit(
             p, seq, phase,
             status="failed",
@@ -2279,9 +2341,10 @@ def record_implement(
 
     # 测试篡改确定性检出硬门（change coder-test-tampering-gate）：装订前对本轮
     # phase 区间做检出 + 申报核验，通过后由本函数完成最终装订（唯一收尾点）。
-    baseline_ref = _test_tampering_baseline_ref(entry, "implement")
+    baseline_ref, baseline_absent_degrade_allowed = _test_tampering_baseline_ref(entry, "implement")
     return _test_tampering_gate_and_finalize(
         p, seq, "implement", base, baseline_ref, commit, parsed,
+        baseline_absent_degrade_allowed=baseline_absent_degrade_allowed,
         done_extra={
             "commit": commit,
             "tasks": tasks,
@@ -2467,9 +2530,10 @@ def record_fix(
 
     # 测试篡改确定性检出硬门（change coder-test-tampering-gate）：区间起点复用
     # 上一 phase 已落盘的 commit（implement_commit 或前一轮 fix-r(N-1) 的 commit）。
-    baseline_ref = _test_tampering_baseline_ref(entry, phase)
+    baseline_ref, baseline_absent_degrade_allowed = _test_tampering_baseline_ref(entry, phase)
     return _test_tampering_gate_and_finalize(
         p, seq, phase, base, baseline_ref, commit, parsed,
+        baseline_absent_degrade_allowed=baseline_absent_degrade_allowed,
         done_extra={
             "commit": commit,
             "fixed": fixed,

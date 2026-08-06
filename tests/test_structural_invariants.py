@@ -417,6 +417,18 @@ def test_record_fix_forwards_tests_verified_to_telemetry(
     _bootstrap_run(make_args, capsys, "add-foo")
     p = env_setup
     p_with_repo = type(p)(**{**p.__dict__, "repo_root": fake_repo})
+
+    # F2（round-4 fix，security）：fix-r1 检出基线须为真实的上一 phase 已装订
+    # commit（implement_commit），否则新规则下 fail-closed 拒绝装订。
+    baseline_commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=fake_repo, capture_output=True, text=True
+    ).stdout.strip()
+
+    def mutate(state):
+        state["progress"][0]["implement_commit"] = baseline_commit
+
+    _state.update_state(p.state_json, p.state_md, mutate)
+
     commit = _make_commit(fake_repo, "fixwire.txt", "fix: wire")
     base = p.run_dir / "001-add-foo"
     base.mkdir(parents=True, exist_ok=True)

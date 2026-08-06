@@ -732,6 +732,39 @@ def test_uncovered_candidates_malformed_declarations_all_uncovered():
     assert tt.uncovered_candidates(candidates, None) == candidates
 
 
+@pytest.mark.parametrize("field", ["reason", "replacement_coverage"])
+def test_uncovered_candidates_lone_surrogate_field_treated_uncovered(field):
+    """F1（round-4 fix，error-handling）：``\\ud800`` 一类合法 JSON 转义序列会被
+    ``json.loads`` 解析为语法合法、但无法用 UTF-8 编码的孤立代理项字符串。此前
+    ``_verified_declaration_map`` 只检查"是否非空字符串"，会把这类声明当作
+    有效覆盖，随后合并进候选并在持久化时以未结构化的 ``UnicodeEncodeError``
+    崩溃。声明校验阶段即须拒绝这类值，让候选保持未覆盖，走既有
+    ``test-tampering-undeclared`` fail-closed 路径。"""
+    candidates = [{"path": "a.py", "qualified_id": "test_a", "signals": ["identifier-vanished"]}]
+    declarations = [
+        {
+            "path": "a.py",
+            "qualified_id": "test_a",
+            "reason": "x",
+            "replacement_coverage": "y",
+            **{field: "\ud800"},
+        }
+    ]
+    assert tt.uncovered_candidates(candidates, declarations) == candidates
+    # merge 阶段（若被误调用）也不应把该声明当作有效匹配，仍应体现为空 reason/
+    # replacement_coverage（合并阶段与覆盖检查复用同一份权威映射）。
+    merged = tt.merge_candidates_and_declarations(candidates, declarations)
+    assert merged == [
+        {
+            "path": "a.py",
+            "qualified_id": "test_a",
+            "signals": ["identifier-vanished"],
+            "reason": "",
+            "replacement_coverage": "",
+        }
+    ]
+
+
 def test_merge_candidates_and_declarations():
     candidates = [{"path": "a.py", "qualified_id": "test_a", "signals": ["identifier-vanished"]}]
     declarations = [{"path": "a.py", "qualified_id": "test_a", "reason": "moved", "replacement_coverage": "b.py::test_a"}]

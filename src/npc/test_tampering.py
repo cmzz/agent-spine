@@ -25,6 +25,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from . import _io
 from .spec_report import _TEST_PATH_RE
 
 # ============================================================
@@ -399,7 +400,21 @@ def _verified_declaration_map(declarations: list[Any] | None) -> dict[tuple[str,
         seen_keys[key] = seen_keys.get(key, 0) + 1
         reason = item.get("reason")
         repl = item.get("replacement_coverage")
-        if isinstance(reason, str) and reason.strip() and isinstance(repl, str) and repl.strip():
+        # F1（round-4 fix，error-handling）：ACK JSON 是合法 JSON 时，`\ud800` 一类
+        # 转义序列会被 json.loads 解析为语法合法、但无法 UTF-8 编码的孤立代理项
+        # 字符串——此前只检查非空字符串即视为"已覆盖"，随后合并进候选并在
+        # write_test_tampering_candidates_json 写盘时以未结构化的 UnicodeEncodeError
+        # 崩溃。这里在声明"是否有效"的判定点就拒绝这类值，让候选保持未覆盖，
+        # 走既有的 test-tampering-undeclared fail-closed 路径，不让不可编码内容有
+        # 机会进入候选合并/持久化。
+        if (
+            isinstance(reason, str)
+            and reason.strip()
+            and not _io.has_lone_surrogate(reason)
+            and isinstance(repl, str)
+            and repl.strip()
+            and not _io.has_lone_surrogate(repl)
+        ):
             candidates_by_key[key] = item
     return {
         key: decl

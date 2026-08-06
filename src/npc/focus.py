@@ -118,10 +118,20 @@ class TestTamperingHistoryError(Exception):
 def write_test_tampering_candidates_json(candidates_path: Path, items: list[dict]) -> Path:
     """把规范化候选（path/qualified_id/signals/reason/replacement_coverage）写入
     ``candidates_path``（``<base>/test-tampering-candidates.json`` 或
-    ``<base>/round-{N}.test-tampering-candidates.json``）。返回路径。"""
+    ``<base>/round-{N}.test-tampering-candidates.json``）。返回路径。
+
+    F1（round-4 fix，error-handling）：``ensure_ascii=True``（而非此前的
+    ``False``）——``reason``/``replacement_coverage`` 是 coder 撰写的自由文本，
+    理论上应已在声明校验阶段（``test_tampering.py::_verified_declaration_map``）
+    与读取校验阶段（``_validate_test_tampering_items``）被拒绝孤立代理项等不可
+    编码内容，但持久化本身作为最后一道防线，MUST 对"所有已接受字符串均可编码"
+    这条不变量做无条件保证，不依赖上游校验没有遗漏。``ensure_ascii=True`` 把
+    任何非 ASCII 码位（含孤立代理项）转成 ``\\uXXXX`` 转义序列，结果字符串恒为
+    纯 ASCII，对任意输入 ``.encode("utf-8")`` 恒定成功，不可能再触发
+    ``UnicodeEncodeError``。"""
     candidates_path.parent.mkdir(parents=True, exist_ok=True)
     candidates_path.write_text(
-        json.dumps(items, ensure_ascii=False, indent=2) + "\n",
+        json.dumps(items, ensure_ascii=True, indent=2) + "\n",
         encoding="utf-8",
     )
     return candidates_path
@@ -164,9 +174,30 @@ def _validate_test_tampering_items(data: object, expected_count: object) -> list
                 # F3：signals 数组元素 MUST 均为字符串，否则下游渲染 join 会抛未结构化 TypeError。
                 if not all(isinstance(s, str) and s for s in val):
                     raise TestTamperingHistoryError("候选申报 signals 数组元素必须均为非空字符串")
+                # F1（round-4 fix，error-handling）：signals 虽来自模块内固定枚举
+                # 常量，正常路径不可能携带孤立代理项，但候选历史文件可能是历史
+                # 版本产物或被直接编辑——与下方其余字段一致，统一做可编码性校验，
+                # 不假设来源可信。
+                if any(_io.has_lone_surrogate(s) for s in val):
+                    raise TestTamperingHistoryError(
+                        "候选申报 signals 数组元素含孤立代理项码位（无法编码为 UTF-8）"
+                    )
             else:
                 if not isinstance(val, str) or not val.strip():
                     raise TestTamperingHistoryError(f"候选申报字段 {field} 必须是非空字符串")
+                # F1（round-4 fix，error-handling）：合法 JSON 的 `\ud800` 一类转义
+                # 序列会被 json.loads 解析为语法合法、但无法 UTF-8 编码的孤立代理项
+                # 字符串——此前的 schema 校验只检查"非空字符串"，接受后该值继续
+                # 流向 focus 渲染（`_sanitize_declared_text`/`_quote_identity_field`）
+                # 与后续持久化，在编码边界才以未结构化的 UnicodeEncodeError 崩溃。
+                # 在结构化校验阶段即拒绝，走既有 TestTamperingHistoryError
+                # fail-closed 路径（`render()` 捕获后映射为
+                # `test-tampering-history-missing`），与「候选历史读取失败」同一
+                # 处理路径，不新增并行的失败态。
+                if _io.has_lone_surrogate(val):
+                    raise TestTamperingHistoryError(
+                        f"候选申报字段 {field} 含孤立代理项码位（无法编码为 UTF-8）"
+                    )
     return data
 
 
@@ -234,11 +265,19 @@ def _sanitize_declared_text(value: object) -> str:
       折叠掉内部换行可阻止申报文本另起一行伪造新的标题/列表结构。
     - 转义反引号：本函数的调用方把结果放进 ``` fenced code block 中展示，反引号
       是可能被解读为"跳出代码块边界"的标记，逐字符转义为全角反引号防止提前闭合围栏。
+    - 转义孤立代理项码位（F1，round-4 fix，error-handling，belt-and-suspenders）：
+      正常路径下含孤立代理项的申报文本应已在更早的结构化校验阶段
+      （``test_tampering.py::_verified_declaration_map`` / 本模块
+      ``_validate_test_tampering_items``）被拒绝，不会流到这里；本函数仍做一次
+      兜底转义，防止校验层出现遗漏时，未转义的孤立代理项随最终渲染文本一路
+      流到 ``render()`` 的 ``output.write_text(..., encoding="utf-8")`` 才以
+      未结构化的 ``UnicodeEncodeError`` 崩溃。
     """
     text = value if isinstance(value, str) else str(value)
     text = text[:_DECLARED_TEXT_MAX_LEN]
     text = re.sub(r"[\r\n]+", " ", text)
     text = text.replace("`", "｀")  # U+FF40 FULLWIDTH GRAVE ACCENT，防止跳出代码围栏
+    text = _io.escape_lone_surrogates(text)
     return text
 
 
@@ -642,12 +681,23 @@ def render(args: argparse.Namespace) -> None:
             test_tampering_md=tampering_md,
         )
 
-    output.write_text(text, encoding="utf-8")
+    # F1（round-4 fix，error-handling，belt-and-suspenders）：写盘/编码这两步理论上
+    # 不应再遇到不可编码内容——候选申报路径的孤立代理项已在
+    # `_validate_test_tampering_items`（结构化校验）与 `_sanitize_declared_text`
+    # （渲染兜底转义）两层被拦截；这里仍显式捕获 `UnicodeEncodeError`，作为
+    # 最后一道防线映射到结构化失败态，MUST NOT 让任何未预见的不可编码内容
+    # 在渲染边界以未结构化 traceback 崩溃退出。
+    try:
+        output_bytes = text.encode("utf-8")
+        output.write_text(text, encoding="utf-8")
+    except UnicodeEncodeError as e:
+        _io.emit_error("focus-render-encode-failed", str(e), exit_code=3)
+        return
     _io.emit(
         {
             "ok": True,
             "output": str(output),
-            "bytes": len(text.encode("utf-8")),
+            "bytes": len(output_bytes),
             "project_context_source": source,
             "fixed_history_items": fixed_count,
             "fixed_history_json": fixed_json_path,

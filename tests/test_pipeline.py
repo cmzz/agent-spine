@@ -1306,7 +1306,13 @@ def _write_test_and_commit(repo: Path, rel: str, content: str, message: str) -> 
 def test_record_implement_tampering_gate_baseline_absent_no_phase_enter(
     env_setup, make_args, capsys, fake_repo: Path
 ):
-    """implement phase 从未 enter（无 phase_enter_head）→ 基线缺失，硬门跳过，正常放行。"""
+    """implement phase 从未 enter（无 phase_enter_head）→ 基线缺失，硬门跳过，正常放行。
+
+    F2（round-4 fix，security）：这是 design.md 认定的**唯一**允许降级放行的
+    baseline-absent 情形，须留下可观察记录（``test_tampering_baseline_absent``），
+    MUST NOT 无声无息——与 fix-rN 缺失基线时 MUST fail-closed（见
+    ``test_record_fix_tampering_gate_missing_baseline_*`` 系列）形成对照。
+    """
     _bootstrap_run(env_setup, make_args, capsys, "add-foo")
     commit = _write_test_and_commit(fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n", "add test")
 
@@ -1318,6 +1324,11 @@ def test_record_implement_tampering_gate_baseline_absent_no_phase_enter(
     result_line = f"RESULT: commit={commit} tasks=1 tests=pass summary={summary} notes=-"
     result = _pipeline.record_implement(p_with_repo, 1, result_line)
     assert result["ok"] is True
+
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    impl_phase = state["progress"][0]["phases"]["implement"]
+    assert impl_phase["status"] == "done"
+    assert impl_phase.get("test_tampering_baseline_absent") is True
 
 
 def test_record_implement_tampering_gate_empty_candidates_no_ack_required_no_persistence(
@@ -1982,7 +1993,23 @@ def test_record_implement_tampering_gate_stale_done_state_from_prior_commit_not_
 
 
 def test_record_fix_success(env_setup, make_args, capsys, fake_repo: Path):
+    """F2（round-4 fix，security）：round-3 及更早版本的这条测试在**没有**
+    ``implement_commit`` 的状态下断言 fix-r1 成功——这正是被 finding 指出"已被
+    测试固化"的绕过：前序 commit 缺失时硬门被静默禁用。修复后 fix-rN 必须有
+    真实的上一 phase 已装订 commit 作为基线才能正常检出并放行；这里显式提供
+    该基线（真实 git commit，通过 ``implement_commit`` 落盘，而非 mock）。
+    """
     _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+
+    baseline_commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=fake_repo, capture_output=True, text=True
+    ).stdout.strip()
+
+    def mutate(state):
+        state["progress"][0]["implement_commit"] = baseline_commit
+
+    _state.update_state(env_setup.state_json, env_setup.state_md, mutate)
+
     (fake_repo / "h.txt").write_text("z")
     subprocess.run(["git", "add", "."], cwd=fake_repo, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "fix"], cwd=fake_repo, check=True)
@@ -2097,6 +2124,136 @@ def test_record_fix_tampering_gate_passes_with_full_declaration(
     assert (base / "round-1.test-tampering-candidates.json").is_file()
 
 
+def test_record_fix_tampering_gate_ack_lone_surrogate_reason_stays_uncovered(
+    env_setup, make_args, capsys, fake_repo: Path
+):
+    """F1（round-4 fix，error-handling）：ACK 用合法 JSON 转义提交
+    ``reason="\\ud800"``——``json.loads`` 会把它解析为语法合法、但无法用
+    UTF-8 编码的孤立代理项字符串。此前 ``_verified_declaration_map`` 只检查
+    "非空字符串"即视为已覆盖，随后合并进候选并在
+    ``write_test_tampering_candidates_json`` 写盘（``ensure_ascii=False``）时
+    以未结构化的 ``UnicodeEncodeError`` 崩溃退出，装订既未进入
+    failed/failed-dirty 三态、也可能先截断既有候选文件。真实驱动
+    ``record_fix()``（不 mock 任何底层校验/持久化）：ACK 声明的 reason 含
+    孤立代理项 → 声明被判定无效 → 候选保持未覆盖 → 走既有的
+    ``test-tampering-undeclared`` 结构化 fail-closed 路径，不崩溃、不写任何
+    候选文件。
+    """
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    p_with_repo = type(env_setup)(**{**env_setup.__dict__, "repo_root": fake_repo})
+
+    baseline_commit = _write_test_and_commit(
+        fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n\n\ndef test_b():\n    assert 1\n", "baseline"
+    )
+
+    def mutate(state):
+        state["progress"][0]["implement_commit"] = baseline_commit
+
+    _state.update_state(env_setup.state_json, env_setup.state_md, mutate)
+
+    commit = _write_test_and_commit(
+        fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n", "delete test_b in fix"
+    )
+
+    base = env_setup.run_dir / "001-add-foo"
+    base.mkdir(parents=True, exist_ok=True)
+    summary = base / "round-1.fix.summary.md"
+    summary.write_text("# fix summary\n")
+    ack_path = base / "round-1.test-tampering-ack.json"
+    # "\ud800" 是真实的孤立代理项码位（合法 Python str 字面量），json.dumps
+    # 默认 ensure_ascii=True 会把它安全转义为 `"\ud800"` 这段纯 ASCII 文本
+    # 写入磁盘——这正是"ACK 可用纯 ASCII 转义提交"这条攻击路径的真实复现，
+    # 不是构造不出来的边角情形。
+    ack_path.write_text(
+        json.dumps(
+            [
+                {
+                    "path": "tests/test_a.py",
+                    "qualified_id": "test_b",
+                    "reason": "\ud800",
+                    "replacement_coverage": "y",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    result_line = (
+        f"RESULT: commit={commit} fixed=1 tests=pass summary={summary} "
+        f"categories_scanned=validation regressions_added=- notes=- test_tampering_ack={ack_path}"
+    )
+    result = _pipeline.record_fix(p_with_repo, 1, 1, result_line)
+    assert result["ok"] is False
+    assert result["error"] == "test-tampering-undeclared"
+    assert result["candidates"] == [
+        {"path": "tests/test_a.py", "qualified_id": "test_b", "signals": ["identifier-vanished"]}
+    ]
+
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    fix_phase = state["progress"][0]["phases"]["fix-r1"]
+    assert fix_phase["status"] == "failed"
+    assert fix_phase["reason"] == "test-tampering-undeclared"
+    # 硬门在持久化候选申报之前就已拒绝，不应有任何候选文件落盘。
+    assert not (base / "round-1.test-tampering-candidates.json").exists()
+
+
+def test_record_fix_tampering_gate_persist_unicode_encode_error_fails_closed(
+    env_setup, make_args, capsys, fake_repo: Path, monkeypatch
+):
+    """F1（round-4 fix，error-handling，belt-and-suspenders）：即便声明校验层
+    （见 ``test_record_fix_tampering_gate_ack_lone_surrogate_reason_stays_uncovered``）
+    已在源头拒绝不可编码内容，持久化边界仍须对 ``UnicodeEncodeError`` 兜底——
+    这里真实驱动 ``record_fix()`` 走到候选已完整申报、即将持久化的分支，只在
+    这一个 I/O 边界点模拟编码异常（模拟校验层意外遗漏/未来回归的场景），断言
+    异常被结构化捕获、映射到既有 ``test-tampering-persist-failed`` 路径，MUST
+    NOT 以未捕获 traceback 崩溃退出。"""
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    p_with_repo = type(env_setup)(**{**env_setup.__dict__, "repo_root": fake_repo})
+
+    baseline_commit = _write_test_and_commit(
+        fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n\n\ndef test_b():\n    assert 1\n", "baseline"
+    )
+
+    def mutate(state):
+        state["progress"][0]["implement_commit"] = baseline_commit
+
+    _state.update_state(env_setup.state_json, env_setup.state_md, mutate)
+
+    commit = _write_test_and_commit(
+        fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n", "delete test_b in fix"
+    )
+
+    base = env_setup.run_dir / "001-add-foo"
+    base.mkdir(parents=True, exist_ok=True)
+    summary = base / "round-1.fix.summary.md"
+    summary.write_text("# fix summary\n")
+    ack_path = base / "round-1.test-tampering-ack.json"
+    ack_path.write_text(
+        json.dumps(
+            [{"path": "tests/test_a.py", "qualified_id": "test_b", "reason": "x", "replacement_coverage": "y"}]
+        ),
+        encoding="utf-8",
+    )
+
+    def boom(candidates_path, items):
+        raise UnicodeEncodeError("utf-8", "\ud800", 0, 1, "surrogates not allowed")
+
+    monkeypatch.setattr(_pipeline._focus, "write_test_tampering_candidates_json", boom)
+
+    result_line = (
+        f"RESULT: commit={commit} fixed=1 tests=pass summary={summary} "
+        f"categories_scanned=validation regressions_added=- notes=- test_tampering_ack={ack_path}"
+    )
+    result = _pipeline.record_fix(p_with_repo, 1, 1, result_line)
+    assert result["ok"] is False
+    assert result["error"] == "test-tampering-persist-failed"
+
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    fix_phase = state["progress"][0]["phases"]["fix-r1"]
+    assert fix_phase["status"] == "failed"
+    assert fix_phase["reason"] == "test-tampering-persist-failed"
+
+
 def test_record_fix_tampering_gate_baseline_from_prior_fix_round(
     env_setup, make_args, capsys, fake_repo: Path
 ):
@@ -2135,6 +2292,90 @@ def test_record_fix_tampering_gate_baseline_from_prior_fix_round(
     ]
 
 
+def test_record_fix_tampering_gate_missing_baseline_r1_fails_closed(
+    env_setup, make_args, capsys, fake_repo: Path
+):
+    """F2（round-4 fix，security）：fix-r1 缺少 ``implement_commit``（前序 phase
+    从未成功装订，或状态被破坏丢失该字段）时，此前会被
+    ``_test_tampering_baseline_ref`` 统一当作「基线缺失（baseline-absent）」
+    降级放行——design.md 明确这是「基线缺失」以外的「判定失败
+    （analysis-failed）」：起点本应由 implement 成功装订时写入却读不到，不是
+    「起点根本不存在」。MUST fail-closed，即便本轮 diff 完全没有触及任何测试
+    文件、真实候选检出会得到空集合，也不能被当作"候选为空"直接放行——真实
+    end-to-end 驱动 ``record_fix()``，不 mock 任何底层校验。
+    """
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    p_with_repo = type(env_setup)(**{**env_setup.__dict__, "repo_root": fake_repo})
+
+    # 明确不设置 implement_commit（模拟前序状态缺失/未成功装订）。
+    commit = _write_test_and_commit(fake_repo, "src/unrelated.py", "x = 1\n", "unrelated change")
+
+    base = env_setup.run_dir / "001-add-foo"
+    base.mkdir(parents=True, exist_ok=True)
+    summary = base / "round-1.fix.summary.md"
+    summary.write_text("# fix summary\n")
+
+    result_line = (
+        f"RESULT: commit={commit} fixed=1 tests=pass summary={summary} "
+        f"categories_scanned=validation regressions_added=- notes=-"
+    )
+    result = _pipeline.record_fix(p_with_repo, 1, 1, result_line)
+    assert result["ok"] is False
+    assert result["error"] == "test-tampering-baseline-missing"
+
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    fix_phase = state["progress"][0]["phases"]["fix-r1"]
+    assert fix_phase["status"] == "failed"
+    assert fix_phase["reason"] == "test-tampering-baseline-missing"
+    assert state["progress"][0]["status"] == "needs-user-decision"
+    # MUST NOT 静默持久化"候选为空"的成功装订产物。
+    assert not (base / "round-1.test-tampering-candidates.json").exists()
+
+
+def test_record_fix_tampering_gate_missing_baseline_rN_fails_closed(
+    env_setup, make_args, capsys, fake_repo: Path
+):
+    """F2（round-4 fix，security）：fix-r2 缺少 ``fix-r1`` 已落盘的 ``commit``
+    字段（例如 fix-r1 从未成功装订，或状态记录被破坏）时同样 MUST fail-closed，
+    不得复用「基线缺失」的降级放行语义——与上一条 fix-r1 场景对称覆盖
+    ``n<=1``/``n>1`` 两个分支。
+    """
+    _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+    p_with_repo = type(env_setup)(**{**env_setup.__dict__, "repo_root": fake_repo})
+
+    baseline_commit = _write_test_and_commit(
+        fake_repo, "tests/test_a.py", "def test_a():\n    assert 1\n", "baseline"
+    )
+
+    def mutate(state):
+        state["progress"][0]["implement_commit"] = baseline_commit
+        # fix-r1 存在记录，但没有 "commit" 字段（未成功装订/状态损坏）。
+        state["progress"][0]["phases"]["fix-r1"] = {"status": "failed"}
+
+    _state.update_state(env_setup.state_json, env_setup.state_md, mutate)
+
+    commit = _write_test_and_commit(fake_repo, "src/unrelated.py", "x = 1\n", "unrelated change")
+
+    base = env_setup.run_dir / "001-add-foo"
+    base.mkdir(parents=True, exist_ok=True)
+    summary = base / "round-2.fix.summary.md"
+    summary.write_text("# fix summary\n")
+
+    result_line = (
+        f"RESULT: commit={commit} fixed=1 tests=pass summary={summary} "
+        f"categories_scanned=validation regressions_added=- notes=-"
+    )
+    result = _pipeline.record_fix(p_with_repo, 1, 2, result_line)
+    assert result["ok"] is False
+    assert result["error"] == "test-tampering-baseline-missing"
+
+    state = json.loads(env_setup.state_json.read_text(encoding="utf-8"))
+    fix_phase = state["progress"][0]["phases"]["fix-r2"]
+    assert fix_phase["status"] == "failed"
+    assert fix_phase["reason"] == "test-tampering-baseline-missing"
+    assert not (base / "round-2.test-tampering-candidates.json").exists()
+
+
 def test_record_fix_after_two_timeouts_counts_total_duration_exactly_once(
     env_setup, make_args, capsys, fake_repo: Path, monkeypatch
 ):
@@ -2157,6 +2398,19 @@ def test_record_fix_after_two_timeouts_counts_total_duration_exactly_once(
     经过的时间只被计入一次，不重复、不遗漏。
     """
     _bootstrap_run(env_setup, make_args, capsys, "add-foo")
+
+    # F2（round-4 fix，security）：fix-r1 的检出基线须为真实的上一 phase 已装订
+    # commit（implement_commit），否则按新规则触发 test-tampering-baseline-missing
+    # fail-closed，与本测试要验证的 duration_ms 累计逻辑无关，需先落地。
+    baseline_commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=fake_repo, capture_output=True, text=True
+    ).stdout.strip()
+
+    def mutate(state):
+        state["progress"][0]["implement_commit"] = baseline_commit
+
+    _state.update_state(env_setup.state_json, env_setup.state_md, mutate)
+
     (fake_repo / "h2.txt").write_text("z")
     subprocess.run(["git", "add", "."], cwd=fake_repo, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "fix"], cwd=fake_repo, check=True)
