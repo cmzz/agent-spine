@@ -303,6 +303,10 @@ class VerifyConfig:
     - ``True``：开启（推荐用于 --auto 档）
     - ``False``：关闭，沿用旧行为（裸信 coder 自报）
     - ``None``（默认）：由调用方根据运行模式决定（interactive=False，auto=True）
+
+    ``test_timeout_sec``：测试门禁的墙钟上限（秒，整数 ≥1）。``None``（默认）用
+    :data:`npc.verify.DEFAULT_TEST_TIMEOUT_SEC`。上限存在的理由见该常量的注释：
+    repo 的 test 命令可能是 watch 模式，无上限时门禁会永久挂住。
     """
 
     test: str | None = None
@@ -310,6 +314,17 @@ class VerifyConfig:
     typecheck: str | None = None
     build: str | None = None
     rerun_tests: bool | None = None
+    test_timeout_sec: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.test_timeout_sec is not None and (
+            not isinstance(self.test_timeout_sec, int)
+            or isinstance(self.test_timeout_sec, bool)
+            or self.test_timeout_sec < 1
+        ):
+            raise ConfigError(
+                f"[verify].test_timeout_sec 必须是整数 ≥1，得到：{self.test_timeout_sec!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -585,6 +600,9 @@ def _build(data: dict, source: str) -> Config:
             typecheck=_opt_str(verify_raw.get("typecheck"), "verify.typecheck", source),
             build=_opt_str(verify_raw.get("build"), "verify.build", source),
             rerun_tests=_opt_bool(verify_raw.get("rerun_tests"), "verify.rerun_tests", source),
+            test_timeout_sec=_opt_int(
+                verify_raw.get("test_timeout_sec"), "verify.test_timeout_sec", source
+            ),
         ),
         scheduler=SchedulerConfig(
             max_parallel=sched_mp_raw,
@@ -620,4 +638,13 @@ def _opt_bool(val: object, name: str, source: str) -> bool | None:
         return None
     if not isinstance(val, bool):
         raise ConfigError(f"{name} 必须是 bool（{source}）")
+    return val
+
+
+def _opt_int(val: object, name: str, source: str) -> int | None:
+    """可选正整数。bool 是 int 的子类，必须显式排除，否则 ``true`` 会被当成 1。"""
+    if val is None:
+        return None
+    if not isinstance(val, int) or isinstance(val, bool):
+        raise ConfigError(f"{name} 必须是整数（{source}）")
     return val

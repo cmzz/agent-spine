@@ -476,3 +476,122 @@ def test_run_tests_repo_locate_failure_exit_3(make_args, capsys, monkeypatch):
     out = json.loads(capsys.readouterr().out)
     assert out["ok"] is False
     assert out["error"] == "env_missing"
+
+
+# ============================================================
+# tests：测试门禁的墙钟上限（watch 模式挂死防线）
+#
+# 背景：2026-08-11 在 ai-router 上，repo 的 `npm test` 是裸 `vitest`（watch 模式），
+# 而门禁 subprocess.run 没有 timeout —— `npc implement record` 静默挂死 30 分钟、
+# 零输出、worker 0% CPU。无人值守 auto 档下等于整条流水线被钉死。
+# ============================================================
+
+
+def test_resolve_test_timeout_default():
+    assert _verify.resolve_test_timeout_sec(_config.Config()) == _verify.DEFAULT_TEST_TIMEOUT_SEC
+
+
+def test_resolve_test_timeout_explicit_override():
+    cfg = _config.Config(verify=_config.VerifyConfig(test_timeout_sec=42))
+    assert _verify.resolve_test_timeout_sec(cfg) == 42
+
+
+def test_verify_config_rejects_non_positive_timeout():
+    with pytest.raises(_config.ConfigError):
+        _config.VerifyConfig(test_timeout_sec=0)
+    with pytest.raises(_config.ConfigError):
+        _config.VerifyConfig(test_timeout_sec=-1)
+
+
+def test_verify_config_rejects_bool_timeout():
+    # bool 是 int 的子类：``true`` 绝不能被当成 1 秒。
+    with pytest.raises(_config.ConfigError):
+        _config.VerifyConfig(test_timeout_sec=True)
+
+
+def test_run_tests_passes_timeout_to_runner(tmp_path, make_args, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text("[project]\nname='x'\n")
+    monkeypatch.setattr(_verify, "_resolve_repo_root", lambda args: repo)
+    monkeypatch.setattr(_verify, "_load_cfg", lambda repo_root: _config.Config())
+
+    captured = {}
+
+    def _runner(cmd, **kwargs):
+        captured["timeout"] = kwargs.get("timeout")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    _verify.run_tests(make_args(), runner=_runner)
+    assert captured["timeout"] == _verify.DEFAULT_TEST_TIMEOUT_SEC
+
+
+def test_run_tests_timeout_emits_failure_and_exits_1(tmp_path, make_args, capsys, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text("[project]\nname='x'\n")
+    cfg = _config.Config(verify=_config.VerifyConfig(test_timeout_sec=7))
+    monkeypatch.setattr(_verify, "_resolve_repo_root", lambda args: repo)
+    monkeypatch.setattr(_verify, "_load_cfg", lambda repo_root: cfg)
+
+    def _hanging(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"), output="watching...\n")
+
+    with pytest.raises(SystemExit) as ei:
+        _verify.run_tests(make_args(), runner=_hanging)
+    assert ei.value.code == 1
+    out = json.loads(capsys.readouterr().out)
+    # 挂死既不算通过，也不伪造退出码
+    assert out["ok"] is False
+    assert out["passed"] is False
+    assert out["timed_out"] is True
+    assert out["timeout_sec"] == 7
+    assert out["exit_code"] is None
+    assert "超时" in out["tail"]
+    assert "watching..." in out["tail"]
+
+
+def test_run_tests_result_timeout_is_failure_not_pass(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text("[project]\nname='x'\n")
+    cfg = _config.Config(verify=_config.VerifyConfig(test_timeout_sec=5))
+
+    def _hanging(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+
+    res = _verify.run_tests_result(repo, cfg, runner=_hanging)
+    assert res["no_command"] is False
+    assert res["passed"] is False
+    assert res["timed_out"] is True
+    assert res["timeout_sec"] == 5
+    assert "超时" in res["tail"]
+
+
+def test_run_tests_result_timeout_tail_survives_bytes_output(tmp_path):
+    # TimeoutExpired 的 stdout/stderr 可能是 bytes 或 None —— tail 构造绝不能自己抛，
+    # 否则超时事实会被一个 TypeError 掩盖成别的失败。
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text("[project]\nname='x'\n")
+
+    def _hanging(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"), output=b"bytes tail\n", stderr=None)
+
+    res = _verify.run_tests_result(repo, _config.Config(), runner=_hanging)
+    assert res["timed_out"] is True
+    assert "bytes tail" in res["tail"]
+
+
+def test_run_tests_result_passes_timeout_to_runner(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text("[project]\nname='x'\n")
+    captured = {}
+
+    def _runner(cmd, **kwargs):
+        captured["timeout"] = kwargs.get("timeout")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    _verify.run_tests_result(repo, _config.Config(), runner=_runner)
+    assert captured["timeout"] == _verify.DEFAULT_TEST_TIMEOUT_SEC

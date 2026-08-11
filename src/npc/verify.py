@@ -27,6 +27,15 @@ from . import paths as _paths
 # 输出末尾保留的行数（stdout/stderr 合并后取尾部）
 TAIL_LINES = 30
 
+# 测试门禁的默认墙钟上限（秒）。
+#
+# 为什么必须有上限：门禁执行的是 repo 自己声明的 test 命令，而这条命令可能是
+# watch 模式（如 Node 仓库常见的 `npm test` = 裸 `vitest`/`jest --watch`）。没有
+# 超时时 subprocess.run 会永久阻塞，表现是 `npc implement/fix record` 静默挂死、
+# 无任何输出、worker 0% CPU —— 2026-08-11 在 ai-router 上实测挂了 30 分钟才被人
+# 肉发现。无人值守的 auto 档下这会把整条流水线钉死。
+DEFAULT_TEST_TIMEOUT_SEC = 1800
+
 # ============================================================
 # 共享：repo 定位 + config 加载（便于测试 monkeypatch）
 # ============================================================
@@ -120,28 +129,74 @@ def _tail(stdout: str, stderr: str, lines: int = TAIL_LINES) -> str:
     return "\n".join(rows[-lines:])
 
 
-def run_tests_result(
-    repo_root: Path, cfg: _config.Config, runner=subprocess.run
-) -> dict:
+def resolve_test_timeout_sec(cfg: _config.Config) -> int:
+    """解析测试门禁的墙钟上限。纯函数，便于单测。
+
+    ``[verify].test_timeout_sec`` 显式覆盖，否则 :data:`DEFAULT_TEST_TIMEOUT_SEC`。
+    """
+    configured = getattr(cfg.verify, "test_timeout_sec", None)
+    if isinstance(configured, int) and not isinstance(configured, bool) and configured > 0:
+        return configured
+    return DEFAULT_TEST_TIMEOUT_SEC
+
+
+def _timeout_tail(exc: subprocess.TimeoutExpired, timeout_sec: int) -> str:
+    """TimeoutExpired 的 tail：先说清超时本身，再附已捕获的输出末尾。
+
+    ``TimeoutExpired.stdout/stderr`` 在超时路径下可能是 None 或 bytes（即使
+    ``text=True``）——统一归一化，绝不让 tail 构造自己抛异常而掩盖超时事实。
+    """
+
+    def _as_text(value) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, bytes):
+            return value.decode("utf-8", errors="replace")
+        return str(value)
+
+    head = (
+        f"[npc] 测试命令超时：{timeout_sec}s 内未退出，已终止。"
+        "若该命令是 watch 模式（如裸 vitest / jest --watch），请在 .npc/config.toml 的 "
+        "[verify].test 显式配置一条会终止的命令。"
+    )
+    captured = _tail(_as_text(exc.stdout), _as_text(exc.stderr))
+    return f"{head}\n{captured}" if captured else head
+
+
+def run_tests_result(repo_root: Path, cfg: _config.Config, runner=subprocess.run) -> dict:
     """record 阶段内部调用：对 coder 自报 tests=pass 做真实复跑。
 
     返回 dict（不 emit、不 SystemExit）：
     - ``{"no_command": True}``：探测不到测试命令，降级不阻塞。
     - ``{"passed": True, "cmd": str, "tail": str}``：复跑通过。
     - ``{"passed": False, "cmd": str, "tail": str}``：复跑失败。
+    - 超时额外带 ``{"timed_out": True, "timeout_sec": int}``，并按**失败**处理
+      （``passed=False``）——挂死既不能算通过，也不能让调用方无限等待。
     """
     cmd = resolve_test_cmd(repo_root, cfg)
     if cmd is None:
         return {"no_command": True}
 
+    timeout_sec = resolve_test_timeout_sec(cfg)
     argv = shlex.split(cmd)
-    proc = runner(
-        argv,
-        shell=False,
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-    )
+    try:
+        proc = runner(
+            argv,
+            shell=False,
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired as e:
+        return {
+            "no_command": False,
+            "passed": False,
+            "timed_out": True,
+            "timeout_sec": timeout_sec,
+            "cmd": cmd,
+            "tail": _timeout_tail(e, timeout_sec),
+        }
     passed = proc.returncode == 0
     return {
         "no_command": False,
@@ -180,14 +235,32 @@ def run_tests(args: argparse.Namespace, runner=subprocess.run) -> None:
 
     # 不裸信可写的 cfg.verify.test：用 shlex.split → argv 列表 + shell=False 执行，
     # 杜绝命令注入（``; rm -rf`` 等元字符不会被 shell 解释）。
+    timeout_sec = resolve_test_timeout_sec(cfg)
     argv = shlex.split(cmd)
-    proc = runner(
-        argv,
-        shell=False,
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-    )
+    try:
+        proc = runner(
+            argv,
+            shell=False,
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired as e:
+        # 超时按失败 emit（exit 1），绝不静默挂住调用方。exit_code=None 明确
+        # 表示"进程没有退出码，是被我们杀掉的"，而不是伪造一个数字。
+        _io.emit(
+            {
+                "ok": False,
+                "cmd": cmd,
+                "exit_code": None,
+                "passed": False,
+                "timed_out": True,
+                "timeout_sec": timeout_sec,
+                "tail": _timeout_tail(e, timeout_sec),
+            }
+        )
+        raise SystemExit(1)
     passed = proc.returncode == 0
     _io.emit(
         {
