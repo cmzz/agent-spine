@@ -1,0 +1,354 @@
+"""Spine 3.2 executive digest and read-only loopback dashboard."""
+from __future__ import annotations
+
+import html
+import json
+import time
+from contextlib import nullcontext
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from . import oracle, policy, series
+from .store import NotFoundError, SpineStore
+
+
+def _safe_attempt_projection(att: dict[str, Any]) -> dict[str, Any]:
+    """Whitelist safe fields for digest/API projection (never expose lease_token or raw paths)."""
+    return {
+        "attempt_id": att["attempt_id"],
+        "task_id": att["task_id"],
+        "provider": att["provider"],
+        "identity": att.get("generator_vendor"),
+        "profile_hash": att.get("profile_hash"),
+        "settlement": att.get("usage_source"),
+        "external_kind": att.get("external_kind"),
+        "review": {key: value for key, value in (att.get("evidence_review") or {}).items()
+                   if key in ("status", "verifier_profile", "verifier_model", "verdict", "candidate_commit")},
+        "model": att["model"],
+        "status": att["status"],
+        "candidate_commit": att.get("candidate_commit"),
+        "reserved_usd": att.get("reserved_usd"),
+        "actual_usd": att.get("actual_usd"),
+        "rejection_reason": att.get("rejection_reason"),
+        "created_at": att.get("created_at"),
+        "updated_at": att.get("updated_at"),
+    }
+
+
+def build_digest_data(store: SpineStore, goal_id: str) -> dict[str, Any]:
+    # Do not let a concurrent add-task give a short list the digest of a longer plan.
+    with store._ro() as conn:
+        conn.execute("BEGIN")
+        return _snapshot(_Snapshot(conn), goal_id)
+
+
+def series_report(store: SpineStore, goal_id: str) -> dict[str, Any]:
+    with store._ro() as conn:
+        conn.execute("BEGIN")
+        return series.report(_Snapshot(conn), goal_id)
+
+
+class _Snapshot(SpineStore):
+    def __init__(self, conn):
+        self.conn = conn
+
+    def _ro(self):
+        return nullcontext(self.conn)
+
+
+def _summary(goal, tasks, attempts, checkpoints, approvals):
+    current = checkpoints[-1]["commit_sha"] if checkpoints else goal["base_sha"]
+    contract = goal["contract"]
+    required = set(contract["scenario_ids"]) if contract else set()
+    proof = {}
+    final = False
+    review = None
+    reviewed = {}
+    for att in attempts:
+        receipt = att.get("oracle_receipt")
+        if (not contract or att["status"] != "verified" or att.get("candidate_commit") != current
+                or not receipt or not receipt.get("passed")):
+            continue
+        scope = receipt.get("scope")
+        ids = tasks[att["task_id"]]["scenario_ids"]
+        try:
+            oracle.validate_receipt(contract, receipt, scope=scope, candidate_commit=current, scenario_ids=ids)
+        except (KeyError, TypeError, ValueError):
+            continue
+        for check in receipt["checks"]:
+            if check["passed"] and check["id"] not in proof:
+                proof[check["id"]] = {"attempt_id": att["attempt_id"], **check}
+        if scope == "final" and (goal["final"] or {}).get("attempt_id") == att["attempt_id"]:
+            final = True
+        if att.get("evidence_review") and not review:
+            reviewed = _safe_attempt_projection(att)["review"]
+            review = reviewed.get("status")
+    verified = goal["phase"] == "verified" and (final if contract else bool(current))
+    waiting = goal["wait_kind"]
+    if approvals:
+        action = "approval_required"
+    elif goal["phase"] in ("paused", "aborted", "needs_human"):
+        action = goal["blocked_code"] or goal["phase"]
+    elif verified:
+        action = "release_requires_authorization"
+    elif goal["phase"] == "verified":
+        action = "inspect_receipt"
+    elif waiting:
+        action = waiting
+    elif contract and not goal["start_key"]:
+        action = "confirm_plan"
+    elif goal["generator_profile"] == "zcode":
+        action = "handoff"
+    else:
+        action = "daemon"
+    return {
+        "scope": contract["change"] if contract else "unbound",
+        "current_sha": current, "delivery_sha": current if verified else None,
+        "required": len(required) if contract else None, "passed": len(proof) if contract else None,
+        "missing": sorted(required - proof.keys()), "proof": proof,
+        "baseline": (goal["baseline"] or {}).get("metric_value"), "target": goal["target_metric"],
+        "next_action": action, "wake_at": goal["wake_at"], "reason": goal["blocked_message"],
+        "verification": ("accepted" if verified else "incomplete") if contract else "legacy_unbound",
+        "model_review": "disabled" if goal["verifier_review_mode"] == "off" else (review or "not_reviewed"),
+        "review_result": reviewed, "release": "not_authorized",
+        "elapsed_sec": max(0, int((goal["updated_at"] if goal["phase"] in ("verified", "aborted")
+                                    else time.time()) - goal["created_at"])),
+    }
+
+
+def _snapshot(store, goal_id):
+    goal = store.get_goal(goal_id)
+    budget = store.get_budget_snapshot(goal_id).to_dict()
+    tasks = store.list_tasks(goal_id)
+    checkpoints = store.list_checkpoints(goal_id)
+    approvals = store.list_approvals(goal_id, status="pending")
+    falsified = store.list_evidence(goal_id, kind="falsified_route", limit=10)
+    records = store.list_attempts(goal_id)
+    summary = _summary(goal, {t["task_id"]: t for t in tasks}, records, checkpoints, approvals)
+    attempts = [_safe_attempt_projection(a) for a in records[:20]]
+    events = [{"kind": ev["kind"], "at": ev["created_at"], "host": ev["payload"].get("host"),
+               **({"change": ev["payload"]} if ev["kind"] == "goal.worker_changed" else {})}
+              for ev in store.list_events(goal_id) if ev["kind"].startswith(("host.", "goal.", "approval."))]
+    if goal["contract"]:
+        goal["contract"].pop("sources", None)
+    goal.pop("holdout_hashes", None)
+    goal.pop("holdout_dir", None)
+    goal.pop("start_key", None)
+
+    task_counts: dict[str, int] = {}
+    for t in tasks:
+        task_counts[t["status"]] = task_counts.get(t["status"], 0) + 1
+
+    return {
+        "summary": summary, "history": events, "goal": goal,
+        "plan_digest": store.plan_digest(goal_id) if goal["contract"] else None,
+        "required_tasks": policy.required(store.conn, goal_id) if goal["contract"] else None,
+        "budget": budget,
+        "task_counts": task_counts,
+        "tasks": tasks,
+        "checkpoints": checkpoints,
+        "pending_approvals": approvals,
+        "recent_falsified_routes": falsified,
+        "recent_attempts": attempts,
+    }
+
+
+def render_digest_markdown(store: SpineStore, goal_id: str) -> str:
+    d = build_digest_data(store, goal_id)
+    g = d["goal"]
+    b = d["budget"]
+    s = d["summary"]
+    history = (g["contract"] or {}).get("series")
+    version = "4.0" if history else "3.2" if g["contract"] else "3.0"
+    lines = [
+        f"# Spine {version} Executive Digest — {g['title']}",
+        "",
+        f"- **Goal ID**: `{g['goal_id']}` (rev `{g['revision']}`) | **Phase**: `{g['phase']}`",
+        f"- **Scope** {s['scope']} · current {s['current_sha']} · delivery {s['delivery_sha']}",
+        f"- **Acceptance** {s['verification']} · {s['passed']}/{s['required']} · gaps {', '.join(s['missing']) or '—'}",
+        f"- **Baseline** {s['baseline']} · target {s['target']} · model review {s['model_review']}",
+        f"- **Spend** ${b['total_committed_usd']:.6f} committed + ${b['total_reserved_usd']:.6f} reserved",
+        f"- **Next** {s['next_action']} · wake {s['wake_at']} · {s['reason'] or ''}",
+        f"- **Worker** {g['generator_profile']} · created by {g['created_by'] or 'legacy'}",
+        f"- **Best Verified Metric**: `{g['best_metric']}` (direction=`{g['metric_direction']}`, target=`{g['target_metric']}`)",
+        f"- **Rounds**: `{g['rounds_completed']}/{g['max_rounds']}` | **No-Progress Streak**: `{g['no_progress_streak']}/{g['max_no_progress_rounds']}`",
+        f"- **Budget (Total)**: `${b['total_used_usd']:.4f} / ${b['total_budget_usd']:.2f}` | **Today ({b['utc_day']})**: `${b['today_used_usd']:.4f} / ${b['daily_budget_usd']:.2f}`",
+        "",
+        "## Task Summary",
+    ]
+    if history:
+        lines.insert(3, "- **Changes** " + " → ".join(history["changes"]))
+    for st, cnt in sorted(d["task_counts"].items()):
+        lines.append(f"- `{st}`: {cnt}")
+
+    if d["pending_approvals"]:
+        lines.append("")
+        lines.append("## Action Required (Pending Human Sign-Off)")
+        for a in d["pending_approvals"]:
+            lines.append(f"- **`{a['approval_id']}`** [{a['kind']}]: {a['title']}")
+
+    if d["checkpoints"]:
+        lines.append("")
+        lines.append("## Verified Checkpoints (Hill-Climbing Trajectory)")
+        for cp in d["checkpoints"][-10:]:
+            lines.append(
+                f"- `{cp['checkpoint_id']}` commit=`{cp['commit_sha'][:10]}` metric=`{cp['metric_value']}`"
+            )
+
+    if d["recent_falsified_routes"]:
+        lines.append("")
+        lines.append("## Recent Falsified Routes")
+        for ev in d["recent_falsified_routes"][:5]:
+            lines.append(f"- `{ev.get('commit_sha') or '-'}` — {ev['summary']}")
+
+    return "\n".join(lines) + "\n"
+
+
+def _render_svg_chart(checkpoints: list[dict[str, Any]]) -> str:
+    pts = [
+        (i, float(cp["metric_value"]))
+        for i, cp in enumerate(checkpoints)
+        if cp.get("metric_value") is not None
+    ]
+    if not pts:
+        return "<p style='color:#6e6e73;font-size:13px'>No verified metric checkpoints yet.</p>"
+    w, h, pad = 560, 160, 24
+    ys = [p[1] for p in pts]
+    ymin, ymax = min(ys), max(ys)
+    span = (ymax - ymin) if ymax > ymin else 1.0
+    coords = []
+    for idx, val in pts:
+        x = pad + (idx / max(1, len(pts) - 1)) * (w - 2 * pad)
+        y = h - pad - ((val - ymin) / span) * (h - 2 * pad)
+        coords.append((round(x, 1), round(y, 1), val))
+    poly = " ".join(f"{x},{y}" for x, y, _ in coords)
+    dots = "".join(
+        f"<circle cx='{x}' cy='{y}' r='4' fill='#0071e3'><title>{val}</title></circle>"
+        for x, y, val in coords
+    )
+    return (
+        f"<svg viewBox='0 0 {w} {h}' style='width:100%;max-width:{w}px;height:auto'>"
+        f"<polyline fill='none' stroke='#0071e3' stroke-width='2.5' points='{poly}'/>"
+        f"{dots}</svg>"
+    )
+
+
+def render_dashboard_html(store: SpineStore, goal_id: str | None = None) -> str:
+    goals = store.list_goals()
+    selected = None
+    if goal_id:
+        selected = build_digest_data(store, goal_id)
+    elif goals:
+        selected = build_digest_data(store, goals[0]["goal_id"])
+
+    version = "3.2" if not selected or selected["goal"]["contract"] else "3.0"
+    if selected is None:
+        body = "<p>No Spine 3.2 goals yet. Run <code>npc goal create ...</code> to start.</p>"
+    else:
+        g = selected["goal"]
+        b = selected["budget"]
+        s = selected["summary"]
+        trace = html.escape(json.dumps({"elapsed_sec": s["elapsed_sec"], "history": selected["history"],
+            "attempts": selected["recent_attempts"], "evidence": s["proof"]}, ensure_ascii=False, indent=2))
+        chart = _render_svg_chart(selected["checkpoints"])
+        tasks_rows = "".join(
+            f"<tr><td><code>{html.escape(t['task_id'])}</code></td>"
+            f"<td>{html.escape(t['subject'])}</td>"
+            f"<td><span class='badge'>{html.escape(t['status'])}</span></td>"
+            f"<td>{t['retry_count']}/{t['max_retries']}</td></tr>"
+            for t in selected["tasks"]
+        )
+        approvals_html = "".join(
+            f"<div class='card warn'><b>{html.escape(a['title'])}</b> "
+            f"(<code>{html.escape(a['approval_id'])}</code>)</div>"
+            for a in selected["pending_approvals"]
+        ) or "<p style='color:#6e6e73;font-size:13px'>No pending human approvals.</p>"
+        body = f"""
+        <div class='grid'>
+          <div class='card'>
+            <h3>{html.escape(g['title'])} <span class='badge'>{html.escape(g['phase'])}</span></h3>
+            <p class='meta'>Goal <code>{html.escape(g['goal_id'])}</code> · rev {g['revision']} ·
+            Worker <code>{html.escape(g['generator_profile'])}</code></p>
+            <p>Current <code>{html.escape(s['current_sha'] or '—')}</code><br>
+            Delivery <code>{html.escape(s['delivery_sha'] or '—')}</code></p>
+            <p>{s['verification']} · {s['passed']}/{s['required']} · Missing {html.escape(', '.join(s['missing']) or '—')}</p>
+            <p>Baseline {s['baseline']} · target {s['target']} · model review {html.escape(s['model_review'])}</p>
+          </div>
+          <div class='card'>
+            <h3>Budget Ledger</h3>
+            <p>Committed ${b['total_committed_usd']:.6f} · Reserved ${b['total_reserved_usd']:.6f}</p>
+            <p>Next {html.escape(s['next_action'])} · wake {s['wake_at']} · {html.escape(s['reason'] or '')}</p>
+            <p class='big'>${b['total_used_usd']:.4f} <span class='meta'>/ ${b['total_budget_usd']:.2f} total</span></p>
+            <p class='meta'>Today ({b['utc_day']}): ${b['today_used_usd']:.4f} / ${b['daily_budget_usd']:.2f}</p>
+          </div>
+        </div>
+        <details class="card"><summary>Evidence, worker and host history</summary><pre>{trace}</pre></details>
+        <div class='card'><h3>Hill-Climbing Trajectory (Best: {g['best_metric']})</h3>{chart}</div>
+        <div class='card'><h3>Pending Human Sign-Off</h3>{approvals_html}</div>
+        <div class='card'><h3>Task Ready-Queue &amp; DAG</h3>
+          <table><thead><tr><th>ID</th><th>Subject</th><th>Status</th><th>Retries</th></tr></thead>
+          <tbody>{tasks_rows}</tbody></table>
+        </div>
+        """
+
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Spine {version} Mission Control</title>
+<style>
+body{{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f5f5f7;color:#1d1d1f;margin:0;padding:24px}}
+pre,code{{white-space:pre-wrap;overflow-wrap:anywhere}}\n.wrap{{max-width:980px;margin:0 auto}}
+.grid{{display:grid;grid-template-columns:2fr 1fr;gap:16px}}
+.card{{background:#fff;border-radius:14px;padding:18px 20px;margin-bottom:16px;box-shadow:0 1px 4px rgba(0,0,0,.06)}}
+.warn{{border-left:4px solid #ff9f0a}}
+.badge{{background:#e8f0fe;color:#0071e3;padding:2px 8px;border-radius:999px;font-size:12px}}
+.meta{{color:#6e6e73;font-size:13px}}
+.big{{font-size:24px;font-weight:600;margin:6px 0}}
+table{{width:100%;border-collapse:collapse;font-size:13px}}
+th,td{{text-align:left;padding:8px;border-bottom:1px solid #eee}}
+</style></head><body><div class="wrap">
+<h1>Spine {version} · Mission Control</h1>{body}
+</div></body></html>"""
+
+
+def make_dashboard_server(
+    store: SpineStore, host: str = "127.0.0.1", port: int = 8765
+) -> ThreadingHTTPServer:
+    """Create a loopback-only HTTP Mission Control server (caller calls ``serve_forever``)."""
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError(f"Mission Control dashboard only binds loopback hosts, got {host!r}")
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send(self, code: int, body: bytes, content_type: str) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/goals":
+                public = [{k: g[k] for k in ("goal_id", "phase", "title", "revision")} for g in store.list_goals()]
+                data = json.dumps({"goals": public}, ensure_ascii=False).encode("utf-8")
+                self._send(200, data, "application/json; charset=utf-8")
+                return
+            if parsed.path.startswith("/api/goals/"):
+                gid = parsed.path.split("/")[3]
+                try:
+                    data = json.dumps(build_digest_data(store, gid), ensure_ascii=False).encode("utf-8")
+                    self._send(200, data, "application/json; charset=utf-8")
+                except NotFoundError:
+                    self._send(404, b'{"error":"not_found"}', "application/json")
+                return
+            try:
+                gid = parse_qs(parsed.query).get("goal_id", [None])[0]
+                page = render_dashboard_html(store, gid).encode("utf-8")
+            except NotFoundError:
+                self._send(404, b'{"error":"not_found"}', "application/json")
+                return
+            self._send(200, page, "text/html; charset=utf-8")
+
+    return ThreadingHTTPServer((host, port), Handler)

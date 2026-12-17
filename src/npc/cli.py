@@ -949,6 +949,11 @@ def _build_parser() -> argparse.ArgumentParser:
         handler=_make_handler("lessons", "gate"), _cmd_path="lessons gate"
     )
 
+    # ===== Spine 3.0 =====
+    from .v3.cli_v3 import register_v3_parsers
+
+    register_v3_parsers(sub)
+
     return parser
 
 

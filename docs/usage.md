@@ -1,4 +1,6 @@
-# 推荐用法：CLI + plugin + CLAUDE.md 三层配置
+# 原有工作流的三层配置
+
+4.2.0 的新安装和更新请先参阅[安装指南](../INSTALL.md)。持久目标的创建与接管见 [spine-goal](../plugins/agent-spine/commands/spine-goal.md)。下文介绍传统的逐项变更工作流。
 
 `npc` 单独可用，但要发挥它作为**自主 harness 底座**的最大价值，需 **CLI + plugin + CLAUDE.md 三层一起配**。本文给出可直接照做的完整步骤。
 
@@ -23,30 +25,30 @@ npc --version          # 应输出当前版本（见 pyproject.toml）
 
 ```text
 # 在 Claude Code 中：
-/plugin marketplace add winewei/agent-spine
+/plugin marketplace add cmzz/agent-spine
 /plugin install agent-spine@agent-spine
 ```
 
-装完得到 5 个能力：commands `/spine-run`、`/spine-spec`、`/spine-analyze` + agents `spine-coder`、`spine-spec-writer`。
+命令包括 `/spine-goal`、`/spine-run`、`/spine-spec` 和 `/spine-analyze`，另有 `spine-coder`、`spine-spec-writer` 两个子代理。
 
-> CLI 与 plugin 版本应保持一致；升级 CLI（`uv tool upgrade npc`，tool 名是 npc）后建议同步 `/plugin update agent-spine@agent-spine`。
+> CLI 与 plugin 版本应保持一致；升级 CLI（`uv tool install --force --from . npc`，tool 名是 npc）后建议同步 `/plugin update agent-spine@agent-spine`。
 
 Codex 使用同一个 plugin root 的原生 manifest/skills：
 
 ```bash
-codex plugin marketplace add /absolute/path/to/agent-spine
+codex plugin marketplace add "$(pwd)"
 codex plugin add agent-spine@agent-spine
 codex --add-dir "$HOME/.spine/worktrees" --add-dir "$HOME/task_log"
 ```
 
-对应入口为 `$agent-spine:spine-run`、`$agent-spine:spine-spec`、`$agent-spine:spine-analyze`。Codex 作为生成者时，代码与 spec 的 LLM review 强制由 Claude 执行；缺少 Claude CLI 时流程停止，不同源降级。
+对应入口为 `$agent-spine:spine-goal`、`$agent-spine:spine-run`、`$agent-spine:spine-spec`、`$agent-spine:spine-analyze`。Codex 作为生成者时，代码与 spec 的 LLM review 强制由 Claude 执行；缺少 Claude CLI 时流程停止，不同源降级。
 
-Kimi Code（验证基线 `0.27.0`；`0.28.0` 已实测同样适用——manifest 路径、hook 事件名、`KIMI_PLUGIN_ROOT`、默认 sub-agent profile `coder` 均未变）也复用同一个 plugin root 的原生 manifest/skills（`.kimi-plugin/plugin.json`），但 Kimi **没有** `codex plugin add` 那种 shell 级插件安装命令——需要在 Kimi 会话内用 `/plugins install <绝对路径>`（会弹出第三方插件信任确认，选 **Trust and install**），并授予与 Codex 相同的两个外置目录访问权限：
+Kimi Code也复用同一个 plugin root 的原生 manifest/skills（`.kimi-plugin/plugin.json`），但 Kimi **没有** `codex plugin add` 那种 shell 级插件安装命令——需要在 Kimi 会话内用 `/plugins install <绝对路径>`（会弹出第三方插件信任确认，选 **Trust and install**），并授予与 Codex 相同的两个外置目录访问权限：
 
 ```text
 # 在 Kimi Code 会话内，用 /plugins 启用本地插件源（Kimi 无对应 shell 命令）：
 /plugins
-# 按 Kimi 的插件管理界面添加本地路径 /absolute/path/to/agent-spine
+# 按 Kimi 的插件管理界面添加本地路径 <仓库绝对路径>
 ```
 
 ```bash

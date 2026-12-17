@@ -1,5 +1,7 @@
 # agent-spine 方案设计
 
+本文保留早期设计，版本行为请参阅[当前路线图](roadmap.md)和[安装指南](../INSTALL.md)。
+
 ## 1. 项目目标
 
 为 Claude Code 的 skill 系统提供"工程化下沉"的命令行工具集，把 skill.md 中确定性的 bash + jq + 模板渲染逻辑迁移到 Python 实现，达成：
@@ -153,17 +155,17 @@ agent-spine/
 
 ```bash
 # 开发期
-git clone git@github.com:winewei/agent-spine.git
+git clone https://github.com/cmzz/agent-spine.git
 cd agent-spine
 uv sync
 uv run npc --help
 
 # 全局安装（CLI 入口 npc 进 PATH）
-uv tool install git+ssh://git@github.com/winewei/agent-spine.git
+uv tool install --from . npc
 npc --help
 
 # 升级
-uv tool upgrade agent-spine
+uv tool install --force --from . npc
 ```
 
 skill.md v2 在顶部用 `npc --version` 检查版本兼容性。

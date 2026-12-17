@@ -470,13 +470,13 @@ def test_make_run_ts_cross_process_suffix_differs():
         [sys.executable, "-c", script],
         capture_output=True,
         text=True,
-        cwd="/Users/ethan/Workspace/agent-spine",
+        cwd=Path(__file__).resolve().parents[1],
     )
     r2 = subprocess.run(
         [sys.executable, "-c", script],
         capture_output=True,
         text=True,
-        cwd="/Users/ethan/Workspace/agent-spine",
+        cwd=Path(__file__).resolve().parents[1],
     )
     assert r1.returncode == 0, f"子进程 1 失败: {r1.stderr}"
     assert r2.returncode == 0, f"子进程 2 失败: {r2.stderr}"

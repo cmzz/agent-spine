@@ -1,5 +1,12 @@
 # npc CLI 契约 v1.2
 
+4.2.0 的持久目标和可选功能分册如下。
+
+- [目标入口](../plugins/agent-spine/commands/spine-goal.md)说明创建、启动、接管和审批。
+- [版本接续](series.md)说明 `npc goal series` 与 `npc goal challenge` 如何查询和复测交付。
+- [项目学习](learning.md)与[独立对照](skill-trial.md)说明 `npc learn` 的候选、预算、停止和核账。
+- [受控协作](collaboration.md)说明 `npc collaboration` 的本地执行范围。
+
 本文件定义 `npc` 命令行工具的稳定对外接口。所有命令默认：
 
 - **stdout**：单行 JSON 对象（除非另有说明）
@@ -87,20 +94,20 @@
 
 ```json
 {
-  "repo_root": "/Users/you/code/foo",
-  "proj_key": "-Users-you-code-foo",
-  "task_log_dir": "/Users/you/task_log/-Users-you-code-foo",
+  "repo_root": "/workspace/example/code/foo",
+  "proj_key": "-workspace-example-code-foo",
+  "task_log_dir": "/workspace/example/task_log/-workspace-example-code-foo",
   "run_ts": "2026-05-22-1545",
-  "run_dir": "/Users/you/task_log/-Users-you-code-foo/2026-05-22-1545",
-  "state_json": "/Users/you/task_log/-Users-you-code-foo/2026-05-22-1545-plan-state.json",
-  "state_md": "/Users/you/task_log/-Users-you-code-foo/2026-05-22-1545-plan-state.md",
-  "index_file": "/Users/you/task_log/-Users-you-code-foo/index.jsonl",
-  "schema_path": "/Users/you/task_log/.new-plan-review-schema.json",
-  "run_events": "/Users/you/task_log/-Users-you-code-foo/2026-05-22-1545/run.events.jsonl",
-  "run_json": "/Users/you/task_log/-Users-you-code-foo/2026-05-22-1545/run.json",
-  "active_json": "/Users/you/task_log/-Users-you-code-foo/active.json",
-  "session_id": "018f5c4a-...-9b3e",
-  "transcript_path": "/Users/you/.claude/projects/.../018f5c4a.jsonl",
+  "run_dir": "/workspace/example/task_log/-workspace-example-code-foo/2026-05-22-1545",
+  "state_json": "/workspace/example/task_log/-workspace-example-code-foo/2026-05-22-1545-plan-state.json",
+  "state_md": "/workspace/example/task_log/-workspace-example-code-foo/2026-05-22-1545-plan-state.md",
+  "index_file": "/workspace/example/task_log/-workspace-example-code-foo/index.jsonl",
+  "schema_path": "/workspace/example/task_log/.new-plan-review-schema.json",
+  "run_events": "/workspace/example/task_log/-workspace-example-code-foo/2026-05-22-1545/run.events.jsonl",
+  "run_json": "/workspace/example/task_log/-workspace-example-code-foo/2026-05-22-1545/run.json",
+  "active_json": "/workspace/example/task_log/-workspace-example-code-foo/active.json",
+  "session_id": "<session-id>",
+  "transcript_path": "/workspace/example/.claude/projects/.../<session-id>.jsonl",
   "session_source": "mtime-1min",
   "needs_resume": false,
   "resume_state_json": null,
@@ -113,18 +120,18 @@
 **stdout（`--shell-exports` 模式）**：
 
 ```
-export NPC_REPO_ROOT='/Users/you/code/foo'
-export NPC_PROJ_KEY='-Users-you-code-foo'
-export NPC_TASK_LOG_DIR='/Users/you/task_log/-Users-you-code-foo'
+export NPC_REPO_ROOT='/workspace/example/code/foo'
+export NPC_PROJ_KEY='-workspace-example-code-foo'
+export NPC_TASK_LOG_DIR='/workspace/example/task_log/-workspace-example-code-foo'
 export NPC_RUN_TS='2026-05-22-1545'
-export NPC_RUN_DIR='/Users/you/task_log/-Users-you-code-foo/2026-05-22-1545'
-export NPC_STATE_JSON='/Users/you/task_log/-Users-you-code-foo/2026-05-22-1545-plan-state.json'
-export NPC_STATE_MD='/Users/you/task_log/-Users-you-code-foo/2026-05-22-1545-plan-state.md'
-export NPC_INDEX_FILE='/Users/you/task_log/-Users-you-code-foo/index.jsonl'
-export NPC_SCHEMA_PATH='/Users/you/task_log/.new-plan-review-schema.json'
-export NPC_RUN_EVENTS='/Users/you/task_log/-Users-you-code-foo/2026-05-22-1545/run.events.jsonl'
-export NPC_SESSION_ID='018f5c4a-...-9b3e'
-export NPC_TRANSCRIPT_PATH='/Users/you/.claude/projects/.../018f5c4a.jsonl'
+export NPC_RUN_DIR='/workspace/example/task_log/-workspace-example-code-foo/2026-05-22-1545'
+export NPC_STATE_JSON='/workspace/example/task_log/-workspace-example-code-foo/2026-05-22-1545-plan-state.json'
+export NPC_STATE_MD='/workspace/example/task_log/-workspace-example-code-foo/2026-05-22-1545-plan-state.md'
+export NPC_INDEX_FILE='/workspace/example/task_log/-workspace-example-code-foo/index.jsonl'
+export NPC_SCHEMA_PATH='/workspace/example/task_log/.new-plan-review-schema.json'
+export NPC_RUN_EVENTS='/workspace/example/task_log/-workspace-example-code-foo/2026-05-22-1545/run.events.jsonl'
+export NPC_SESSION_ID='<session-id>'
+export NPC_TRANSCRIPT_PATH='/workspace/example/.claude/projects/.../<session-id>.jsonl'
 export NPC_SESSION_SOURCE='mtime-1min'
 export NPC_NEEDS_RESUME='false'
 export NPC_RESUME_STATE_JSON=''
@@ -147,7 +154,7 @@ export NPC_RESUME_STATE_JSON=''
 ```json
 {
   "needs_resume": true,
-  "state_json": "/Users/you/task_log/.../2026-05-21-2030-plan-state.json",
+  "state_json": "/workspace/example/task_log/.../2026-05-21-2030-plan-state.json",
   "last_updated_at": "2026-05-21T20:45:11+08:00",
   "completed_changes": 5,
   "total_changes": 12,
@@ -513,7 +520,7 @@ Recommendation: 添加 len(username) > 256 的判定...
   "phase": "implement",
   "seq": 1,
   "change_id": "add-foo",
-  "output": "/Users/you/task_log/.../001-add-foo/implement.prompt.md",
+  "output": "/workspace/example/task_log/.../001-add-foo/implement.prompt.md",
   "bytes": 2344,
   "template_version": "1.0.0"
 }

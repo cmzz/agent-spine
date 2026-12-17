@@ -1,71 +1,50 @@
-# agent-spine
+# Agent Spine
 
-> 人驾驭的自主 harness（原生运行于 Claude Code 或 Codex）——从 spec 到结果交付。
->
-> 主 session 调度、spine-coder 执行、确定性动作委托给内置的 `npc` 执行层（`src/npc`）。
+用 OpenSpec 定义要交付的行为，用 Git 隔离执行过程，用独立验收决定哪次提交可以交付。宿主负责提出目标和授权，执行端选择实现路径。命令行工具 `npc` 保存任务、预算和证据，支持在聊天结束或进程重启后继续同一个目标。
 
-本仓库是 **harness 的上层**（plugin + skill + 宪法），并**内置完整的确定性执行层 `npc`**（`src/npc`，Python 包名即 `npc`）。
+**4.2.0** · [安装与升级](INSTALL.md) · [发布说明](docs/release-4.2.0.md) · [项目路线](docs/roadmap.md) · [CLI 契约](docs/cli.md)
 
-- **智能层**：[`/spine-run`](plugins/agent-spine/commands/spine-run.md) 编排 plan→implement→review→fix→archive；[`/spine-spec`](plugins/agent-spine/commands/spine-spec.md) 编排独立的 spec 生成 + 强制语义评审循环；[`/spine-analyze`](plugins/agent-spine/commands/spine-analyze.md) 读跨 run 指标做自迭代。
-- **执行层**：[`spine-coder`](plugins/agent-spine/agents/spine-coder.md)（实现/修复）与 [`spine-spec-writer`](plugins/agent-spine/agents/spine-spec-writer.md)（spec 撰写）两个 subagent。
-- **底座**：内置 `npc` CLI（`src/npc`）。
-- **宪法**：[docs/principles.md](docs/principles.md) 4 条不变量。
+## 从哪里开始
 
----
+| 目标 | 入口 |
+| --- | --- |
+| 在仓库内逐项实现、复审、修复和归档变更 | [spine-run](plugins/agent-spine/commands/spine-run.md) |
+| 将需求变成可审查的 OpenSpec 规格 | [spine-spec](plugins/agent-spine/commands/spine-spec.md) |
+| 登记一个可恢复、可交接的持久目标 | [spine-goal](plugins/agent-spine/commands/spine-goal.md) |
+| 在已验收版本上继续迭代、对旧交付补测 | [版本接续和复测](docs/series.md) |
+| 评估工作方法是否值得带到下一个任务 | [项目学习](docs/learning.md) · [独立对照](docs/skill-trial.md) |
+| 检查多个调查员之间怎样传递证据 | [本地只读协作](docs/collaboration.md) |
+| 分析多次运行的指标 | [spine-analyze](plugins/agent-spine/commands/spine-analyze.md) |
 
 ## 安装
 
+在有 Python 3.11+、Git 和 uv 的环境中执行。Python 包名和命令名均为 `npc`。
+
 ```bash
-git clone https://github.com/winewei/agent-spine.git
+git clone https://github.com/cmzz/agent-spine.git
 cd agent-spine
-
-# 1) 装 npc CLI（内置 src/npc，从仓库根安装）
-uv tool install --force --from . npc
-npc --version          # 应输出当前版本（见 pyproject.toml）
-
-# 2) 装 harness plugin（Claude Code 内）
-#   /plugin marketplace add <本仓库路径或 winewei/agent-spine>
-#   /plugin install agent-spine@agent-spine
-
-# 或装到 Codex
-codex plugin marketplace add "$(pwd)"
-codex plugin add agent-spine@agent-spine
+uv tool install --from . npc
+npc --version
+npc doctor
 ```
 
-> **推荐三层配置**（CLI + plugin + CLAUDE.md 片段）见 [docs/usage.md](docs/usage.md)。`npc` 完整契约见 [docs/cli.md](docs/cli.md)。
+[安装指南](INSTALL.md)包含宿主插件、升级、兼容性和回退步骤。只使用 CLI 时无需安装插件。准备切换版本的项目应先停止旧进程并备份目标库。
 
-### 一句话安装（面向 agent）
+## 持久目标与普通工作流
 
-在仓库根执行（幂等，详见 [INSTALL.md](INSTALL.md)）：
+在目标仓库中先运行 `npc router list` 和 `npc goal create --help`。按照[目标配置指南](plugins/agent-spine/README.md)选择变更、允许修改的路径、独立验收程序和预算。用 `--preview` 检查实际承诺，再提交相同参数及确认摘要。启动后使用同一项目和目标库检查进展。
 
 ```bash
-uv tool install --force --from . npc && claude plugin marketplace add "$(pwd)" && claude plugin install agent-spine@agent-spine --scope user
+npc goal show --host "$HOST" --goal-id "$GOAL_ID"
+npc goal digest --host "$HOST" --goal-id "$GOAL_ID" --format markdown
+npc goal series --host "$HOST" --goal-id "$GOAL_ID"
 ```
 
-### Claude Code Plugin 安装（手动）
+`HOST` 为宿主标识，`GOAL_ID` 为创建时返回的目标编号。持久目标需要运行 `npc daemon` 的进程。重启后从同一目标库恢复，未结算费用和状态不明的调用需要核对。首次确认版本接续会升级整个目标库，详见[迁移与回退](docs/series.md)。
 
-```text
-# 在 Claude Code 中执行：
-/plugin marketplace add <本仓库绝对路径>   # 或 winewei/agent-spine
-/plugin install agent-spine@agent-spine
-```
+项目学习默认关闭。启用后的默认试验额度为零。版本之间始终独立验收。本地协作命令只执行受控探针，不调用付费托管团队，也不能代替项目签收。
 
-装完得到 `/spine-run`、`/spine-spec`、`/spine-analyze` 三个 command 与 `spine-coder`、`spine-spec-writer` 两个 agent（**重启 Claude Code 后生效**）。Plugin 升级 `/plugin update agent-spine@agent-spine`。
-
-### Codex Plugin 安装
-
-```bash
-# 在 agent-spine 仓库根：注册本地/ Git marketplace，然后安装 plugin
-codex plugin marketplace add "$(pwd)"
-codex plugin add agent-spine@agent-spine
-
-# agent-spine 的 worktree 和轨迹在当前工程之外，需显式给 Codex scoped write access
-codex --add-dir "$HOME/.spine/worktrees" --add-dir "$HOME/task_log"
-```
-
-Codex 中使用 `$agent-spine:spine-run`、`$agent-spine:spine-spec`、`$agent-spine:spine-analyze`。Codex skill 只映射宿主工具，完整阶段逻辑仍读取同一份 Claude command workflow；`npc init --runtime-host codex` 会记录载体身份。Codex 写出的 code/spec 默认且强制交给 Claude review，Claude 不可用时停止并报告依赖错误，不降级为 Codex 自审。
-
-> npc CLI（内置 `src/npc`）与 plugin 相互独立：CLI 机器级装一次，plugin 用户级装一次。`npc` 的命令速查/契约见 [docs/cli.md](docs/cli.md)。
+下文保留原有 `spine-run` 工作流的命令和文件布局。它使用独立运行目录。持久目标的状态通过上面的 `goal` 命令查询。
 
 ### 系统依赖
 
@@ -73,7 +52,7 @@ Codex 中使用 `$agent-spine:spine-run`、`$agent-spine:spine-spec`、`$agent-s
 - `git`（必需）
 - `jq`（推荐；`npc state get` 输出 JSON 时下游 shell 经常需要 jq 取字段）
 - `codex` / `claude` CLI（按生成来源选择 review；Codex 生成必须由 Claude review）
-- `openspec` CLI（仅 `npc archive run` 需要）
+- `openspec` CLI（生成、验证和归档 OpenSpec 变更时使用）
 - `portable-timeout`（自动安装到 `~/.local/bin/`，跨平台 timeout wrapper；首次 `npc init` 时自举）
 
 ---
@@ -263,7 +242,7 @@ bin = "codex"              # 可省略；默认 PATH 查找
 
 [review.claude]
 bin = "claude"             # 可省略；默认 PATH 查找
-model = "claude-opus-4-7"  # 可省略；省略则用 claude 默认 model
+model = "<review-model>"  # 可省略；省略则用 claude 默认 model
 extra_args = ["--permission-mode", "default"]   # 可省略
 ```
 
@@ -283,7 +262,7 @@ engine = "claude"
 
 [review.claude]
 bin = "claude"
-extra_args = ["--settings", "/Users/you/.claude/qwen-settings.json"]
+extra_args = ["--settings", "<settings-file>"]
 ```
 
 四个易错点：
