@@ -54,12 +54,14 @@ from npc.v3 import evolution_suite as evaluation
 
 plan = evaluation.preview(private_dir, project_dir)
 pin = plan["seal"]  # 由独立评测端留存
-tickets = evaluation.tickets(private_dir, project_dir, pin)
+run = plan["run"]  # 每轮重新 preview，同一轮重放沿用原 run
+tickets = evaluation.tickets(private_dir, project_dir, pin, run)
 # 独立执行端每次只拿一张任务单。测量并收齐回执后再统计。
-report = evaluation.report(private_dir, project_dir, pin, receipts)
+report = evaluation.report(private_dir, project_dir, pin, run, receipts,
+                          measurements=collector_events)
 ```
 
-每张回执复制任务单的 `request`、`artifact`、`config`，另记 `answer`（发现问题时为 true，超时为 null）、`errors`、`cost_micros` 与 `ms`（均为非负整数）。仅在评测端汇总。接口不会发起付费请求、替调用方保管摘要、认证执行者或改变生效版本。示例已公开，仅供回归。
+执行端只交回 `request` 和 `answer`（发现问题为 true，超时为 null）。独立采集端提供相同请求的 `request`、`answer`、本轮唯一的执行记录标识 `event`、观测到的 `artifact` 和 `config`、`errors`、`cost_micros` 与 `ms`（后三项为非负整数）。两份输入都必须逐项齐全，可乱序。不能把执行端自报的数据复制到采集记录。评测端必须另存本轮 `run` 和原始证据，同一轮重算仍然只算一次试验。旧版离线单据缺少场次关联，不可直接复用。仅在评测端汇总。接口不会发起付费请求、替调用方保管摘要、认证执行者或改变生效版本。示例已公开，仅供回归。
 
 ## 一个请求收到多次回复
 
