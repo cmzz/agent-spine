@@ -7,6 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from npc import __version__
 from .. import _io
 from . import challenge, contracts, external, host
 from . import daemon as _daemon
@@ -203,7 +204,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_oracle = sub.add_parser(
         "oracle",
         aliases=["verifier"],
-        help="Spine 3.2 独立防作弊验收裁判（别名 verifier）",
+        help="独立防作弊验收裁判（别名 verifier）",
     )
     sub_oracle = p_oracle.add_subparsers(dest="oracle_cmd", required=True)
     p_ov = sub_oracle.add_parser("verify", help="对工作区执行独立 Verifier/Oracle 验收")
@@ -221,7 +222,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_ov.set_defaults(handler=cmd_oracle_verify, _cmd_path="oracle verify")
 
     # ===== ledger =====
-    p_ledger = sub.add_parser("ledger", help="Spine 3.2 美元硬预算账本")
+    p_ledger = sub.add_parser("ledger", help="美元硬预算账本")
     p_ledger.add_argument("--db", default=None)
     sub_ledger = p_ledger.add_subparsers(dest="ledger_cmd", required=True)
     p_ls = sub_ledger.add_parser("show", help="查看目标预算快照与明细")
@@ -229,7 +230,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_ls.set_defaults(handler=cmd_ledger_show, _cmd_path="ledger show")
 
     # ===== registry =====
-    p_reg = sub.add_parser("registry", help="Spine 3.2 跨 run 验收工具库（HarnessGym）")
+    p_reg = sub.add_parser("registry", help="跨 run 验收工具库（HarnessGym）")
     p_reg.add_argument("--registry-dir", default=None)
     sub_reg = p_reg.add_subparsers(dest="registry_cmd", required=True)
 
@@ -250,7 +251,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_rq.set_defaults(handler=cmd_registry_qualify, _cmd_path="registry qualify")
 
     # ===== router =====
-    p_rtr = sub.add_parser("router", help="Spine 3.2 跨厂商/国产/开源模型路由器")
+    p_rtr = sub.add_parser("router", help="跨厂商/国产/开源模型路由器")
     sub_rtr = p_rtr.add_subparsers(dest="router_cmd", required=True)
     p_rtrl = sub_rtr.add_parser("list", help="列出内置与自定义模型/CLI 配置及就绪状态")
     p_rtrl.set_defaults(handler=cmd_router_list, _cmd_path="router list")
@@ -496,7 +497,7 @@ def cmd_goal_digest(args: argparse.Namespace) -> None:
 def cmd_goal_dashboard(args: argparse.Namespace) -> None:
     store = _store_from_args(args)
     server = _digest.make_dashboard_server(store, host=args.host, port=args.port)
-    _io.warn(f"Spine 3.2 Mission Control listening on http://{args.host}:{args.port}")
+    _io.warn(f"Spine {__version__} Mission Control listening on http://{args.host}:{args.port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -506,15 +507,30 @@ def cmd_goal_dashboard(args: argparse.Namespace) -> None:
 
 
 def cmd_daemon_run(args: argparse.Namespace) -> None:
-    store = _store_from_args(args)
-    max_ticks = 1 if args.once else args.max_ticks
-    results = _daemon.run_daemon(
-        store,
-        goal_id=args.goal_id,
-        max_ticks=max_ticks,
-        poll_sec=args.poll_sec,
-        use_worktree=True,
-    )
+    # A service may run forever. Send a safe signal immediately and keep
+    # the count independent of the scheduler's bounded recent-results list.
+    failures = 0
+
+    def on_failure(result: dict) -> None:
+        nonlocal failures
+        failures += 1
+        _io.warn(f"daemon {result['action']} goal={result['goal_id']!r}")
+
+    try:
+        results = _daemon.run_daemon(
+            _store_from_args(args),
+            goal_id=args.goal_id,
+            max_ticks=1 if args.once else args.max_ticks,
+            poll_sec=args.poll_sec,
+            use_worktree=True,
+            on_failure=on_failure,
+        )
+    except Exception as exc:
+        _io.emit_error("daemon_failed", type(exc).__name__, exit_code=1)
+        return
+    if failures:
+        _io.emit({"ok": False, "failure_count": failures, "ticks": results})
+        raise SystemExit(1)
     _io.emit({"ok": True, "ticks": results})
 
 

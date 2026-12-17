@@ -1,4 +1,4 @@
-# 安装 Agent Spine 4.2.0
+# 安装 Agent Spine 4.2.1
 
 Spine 包含命令行工具 `npc` 和可选的宿主插件。所有宿主共用同一个 CLI。
 
@@ -14,7 +14,7 @@ npc --version
 npc doctor
 ```
 
-本发行版应显示 `npc 4.2.0`。安装前可核对 `pyproject.toml` 中的版本。开发环境可在仓库内使用 `uv sync --locked` 和 `uv run npc --version`，无需覆盖当前用户的工具。
+本发行版应显示 `npc 4.2.1`。安装前可核对 `pyproject.toml` 中的版本。开发环境可在仓库内使用 `uv sync --locked` 和 `uv run npc --version`，无需覆盖当前用户的工具。
 
 若命令不可见，用 `uv tool dir --bin` 查看可执行目录。可运行 `uv tool update-shell` 后重新打开终端。用 `command -v npc` 确认当前命令的来源。根据 `npc doctor` 的结果补齐实际工作流依赖。涉及规格生成、验证或归档时需要 OpenSpec CLI。生成和模型复审分别依赖对应执行端，必须遵守项目的预算和独立性配置。
 

@@ -13,6 +13,8 @@ Implements two Layer-3 memory pillars:
 
 from __future__ import annotations
 
+from npc import __version__
+
 import hashlib
 import json
 import os
@@ -250,7 +252,7 @@ class BoundedMemoryStore:
         falsified_routes: list[str] | None = None,
     ) -> dict[str, Any]:
         """Rebuild ``MEMORY.md`` index strictly under 200 lines & 25KB (deduplicated)."""
-        lines: list[str] = ["# Spine 3.0 Memory Index", ""]
+        lines: list[str] = [f"# Spine {__version__} Memory Index", ""]
         seen: set[str] = set()
 
         for slug, title, hook in verified_facts:

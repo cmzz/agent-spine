@@ -6,6 +6,7 @@ import json
 import subprocess
 from pathlib import Path
 
+from npc import __version__
 from npc.cli import main as cli_main
 from npc.v3 import daemon as _daemon
 from npc.v3 import digest as _digest
@@ -235,11 +236,13 @@ def test_cli_v3_and_dashboard_render(tmp_path: Path, capsys) -> None:
 
     cli_main(["goal", "--db", str(db), "digest", "--goal-id", gid, "--format", "markdown"])
     md = capsys.readouterr().out
-    assert "Spine 3.0 Executive Digest" in md
+    assert f"Spine {__version__} Executive Digest" in md
 
     html_page = _digest.render_dashboard_html(SpineStore(db), gid)
-    assert "Spine 3.0 · Mission Control" in html_page
+    assert f"Spine {__version__} · Mission Control" in html_page
     assert "CLI Goal" in html_page
+    empty = _digest.render_dashboard_html(SpineStore(tmp_path / "empty.sqlite"))
+    assert f"Spine {__version__} · Mission Control" in empty
 
     # Dashboard must reject non-loopback host binding
     import pytest

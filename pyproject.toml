@@ -1,6 +1,6 @@
 [project]
 name = "npc"
-version = "4.2.0"
+version = "4.2.1"
 description = "Agent Spine CLI for long-running OpenSpec goals, isolated execution, and independent verification."
 requires-python = ">=3.11"
 authors = [{ name = "alpha" }]
