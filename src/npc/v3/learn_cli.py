@@ -17,6 +17,7 @@ def register(sub):
         "drain",
         "history",
         "show",
+        "compose",
         "trial",
         "enroll",
         "plan",
@@ -34,7 +35,10 @@ def register(sub):
             p.add_argument("--total", type=float, default=0)
             p.add_argument("--daily", type=float)
             p.add_argument("--per-skill", type=float)
-        if action in ("show", "trial", "stop"):
+        if action == "compose":
+            p.add_argument("--facts", help="JSON object of aggregate integer observations")
+            p.add_argument("--expect-digest")
+        if action in ("show", "compose", "trial", "stop"):
             p.add_argument("--candidate", required=action != "stop")
         if action == "plan":
             p.add_argument("--goal-id", required=True)
@@ -83,6 +87,23 @@ def _run(args):
             daily=args.daily,
             per_skill=args.per_skill,
         )
+    if op == "compose":
+        from .evolution import compose
+
+        facts = None
+        if args.facts is not None:
+            if len(args.facts) > 4096:
+                raise ValueError("invalid_observations")
+
+            def unique(pairs):
+                if len(dict(pairs)) != len(pairs):
+                    raise ValueError("invalid_observations")
+                return dict(pairs)
+
+            facts = json.loads(args.facts, object_pairs_hook=unique)
+            if type(facts) is not dict:
+                raise ValueError("invalid_observations")
+        return compose(store, repo, args.candidate, facts=facts, expect_digest=args.expect_digest)
     if op == "show":
         return learning.describe(store, repo, args.candidate)
     if op == "history":
