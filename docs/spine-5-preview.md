@@ -60,3 +60,18 @@ report = evaluation.report(private_dir, project_dir, pin, receipts)
 ```
 
 每张回执复制任务单的 `request`、`artifact`、`config`，另记 `answer`（发现问题时为 true，超时为 null）、`errors`、`cost_micros` 与 `ms`（均为非负整数）。仅在评测端汇总。接口不会发起付费请求、替调用方保管摘要、认证执行者或改变生效版本。示例已公开，仅供回归。
+
+## 一个请求收到多次回复
+
+Luna 的故障演练里，客户端断线后用相同幂等键重试，两个 HTTP 响应指向同一条持久任务。请从可信执行记录中逐条读取实际副作用，从成功回执中读取请求与结果的关联。使用同一范围内的匿名标识，把下面的合成输入保存为项目以外的本机临时文件。不要写入客户信息或密钥。
+
+```json
+{"expected_request":"r1","effects":[{"request":"r1","effect":"run1"}],"receipts":[{"request":"r1","effect":"run1"},{"request":"r1","effect":"run1"}],"facts":{"pending_count":0,"revision_checked":1}}
+```
+
+```sh
+npc learn --db "$DB" compose --repo "$REPO" --candidate "$ID" \
+  --expect-digest "$(jq -r .digest preview.json)" --recovery-stdin < "$LEDGER"
+```
+
+一次仅核验一个预期请求。两个相同回执只算一次确认，执行记录保留原始条数。错配和孤立回执会触发 `request_effect_binding`。其他整数观测依候选工具而定。输入最多 4096 个字符，不接受额外指定执行数或回执数。报告不回显标识。恢复类候选预览增加了协议版本，旧摘要需要重新预览。单独使用 `--facts` 只能检验计数，不能证明回执对应了正确工作。两种输入都不能改变生效版本。

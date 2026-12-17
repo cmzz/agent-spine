@@ -42,6 +42,8 @@ def _compile(candidate):
         "evidence_digest": contracts.digest(sorted(candidate["evidence"])),
         "files": {"SKILL.md": skill, "tool.json": tool},
     }
+    if method == "recovery":
+        plan["recovery_input"] = "request-effect-ledger.v1"
     return {**plan, "digest": contracts.digest(plan)}
 
 
@@ -70,17 +72,56 @@ def _check(tool, facts):
     return {"result": verdict, "missing": missing, "failed": failed}
 
 
-def compose(store, repo, key, *, facts=None, expect_digest=None):
+def _recovery(tool, ledger):
+    """One logical request. Count durable effects, collapse only equivalent acknowledgments."""
+    keys = {"expected_request", "effects", "receipts", "facts"}
+    if (tool["name"] != "check-recovery" or type(ledger) is not dict
+            or set(ledger) != keys or type(ledger["facts"]) is not dict
+            or set(ledger["facts"]) & {"effect_count", "receipt_count"}):
+        raise ValueError("invalid_recovery_ledger")
+
+    def identifier(value):
+        if not isinstance(value, str) or not value or len(value) > 128 or value.strip() != value:
+            raise ValueError("invalid_recovery_identifier")
+        return value
+
+    def events(field):
+        rows = ledger[field]
+        if type(rows) is not list:
+            raise ValueError("invalid_recovery_events")
+        result = []
+        for row in rows:
+            if type(row) is not dict or set(row) != {"request", "effect"}:
+                raise ValueError("invalid_recovery_event")
+            result.append((identifier(row["request"]), identifier(row["effect"])))
+        return result
+
+    expected = identifier(ledger["expected_request"])
+    effects = events("effects")
+    receipts = set(events("receipts"))
+    verdict = _check(tool, dict(ledger["facts"], effect_count=len(effects),
+                                receipt_count=len(receipts)))
+    # Equal counts cannot rule out an orphan acknowledgment or a wrong request.
+    if any(req != expected for req, _ in effects) or receipts - set(effects):
+        verdict["failed"].append("request_effect_binding")
+        verdict["result"] = "failed"
+    return verdict
+
+
+def compose(store, repo, key, *, facts=None, expect_digest=None, recovery=None):
     """Recompile from current evidence even for replays. No activation or trial credit."""
     with store._ro() as conn:
         _, _, candidate, _ = learning._verified_candidate(conn, repo, key)
         package = _compile(candidate)
-        if facts is None and expect_digest is None:
+        if facts is None and expect_digest is None and recovery is None:
             return package
         if not expect_digest or expect_digest != package["digest"]:
             raise ValueError("evolution_digest_mismatch")
+        if facts is not None and recovery is not None:
+            raise ValueError("ambiguous_observations")
+        tool = package["files"]["tool.json"]
         return {
             "mode": "diagnostic",
             "digest": expect_digest,
-            **_check(package["files"]["tool.json"], facts),
+            **(_recovery(tool, recovery) if recovery is not None else _check(tool, facts)),
         }
