@@ -4,6 +4,7 @@ The evaluator owns the private directory and dispatches one blind ticket at a
 time. A digest detects drift, not who collected an observation.
 """
 
+import hashlib
 import json
 import re
 import secrets
@@ -136,11 +137,24 @@ def record_diagnostic(store, directory, repo, pin, run, receipts, *, measurement
     return _register(store, pin, run, events, result)
 
 
+def _check_material(ticket, event, sample):
+    """Compare immutable snapshots observed for this event, including repeated arms."""
+    if (type(sample) is not dict or set(sample) != {"request", "event", "config", "artifact"}
+            or sample["request"] != ticket["request"] or sample["event"] != event):
+        raise ValueError("invalid_material")
+    for field in ("config", "artifact"):
+        data = sample[field]
+        if (type(data) is not bytes or not data
+                or "sha256:" + hashlib.sha256(data).hexdigest() != ticket[field]):
+            raise ValueError("invalid_material")
+
+
 def record_metered_diagnostic(store, directory, repo, pin, run, receipts, *,
-                               read_execution, read_charge):
+                               read_execution, read_charge, read_material=None):
     """Evaluator only. Read separate final records by planned request, never by runner input.
 
-    The embedding evaluator must authenticate both readers. A charge is the
+    The embedding evaluator must authenticate all readers. Optional read_material
+    returns the loaded config and artifact bytes for one request and event. A charge is the
     final aggregate for one request including retries, in integer micro-USD.
     A timeout still needs a finalized charge. This grants no trial credit.
     """
@@ -149,6 +163,10 @@ def record_metered_diagnostic(store, directory, repo, pin, run, receipts, *,
         raise ValueError("incomplete_matrix")
     replies = [r.copy() if type(r) is dict else r for r in receipts]
     _answers(replies, {t["request"] for t in planned})
+    if read_material is not None and any(
+            not re.fullmatch(r"sha256:[0-9a-f]{64}", ticket[field])
+            for ticket in planned for field in ("config", "artifact")):
+        raise ValueError("invalid_material_pin")
     events, charges = [], {}
     for ticket in planned:
         request = ticket["request"]
@@ -158,6 +176,8 @@ def record_metered_diagnostic(store, directory, repo, pin, run, receipts, *,
                 or any(row[k] != ticket[k] for k in ("request", "config", "artifact"))):
             raise ValueError("invalid_execution_record")
         event = row.copy()
+        if read_material is not None:
+            _check_material(ticket, event["event"], read_material(request))
         invoice = read_charge(request)
         if (type(invoice) is not dict
                 or set(invoice) != {"request", "event", "charge_id", "currency", "final", "cost_micros"}
@@ -173,15 +193,18 @@ def record_metered_diagnostic(store, directory, repo, pin, run, receipts, *,
     # Re-check pinned files after all external reads. The existing scorer
     # validates types, event uniqueness, answers, timeouts and cost bounds.
     result = report(directory, repo, pin, run, replies, measurements=events)
-    return _register(store, pin, run, events, result, charges=charges)
+    return _register(store, pin, run, events, result, charges=charges,
+                     checked_material=read_material is not None)
 
 
-def _register(store, pin, run, events, result, *, charges=None):
+def _register(store, pin, run, events, result, *, charges=None, checked_material=False):
     round_id = digest(["diagnostic-round-v1", run])
     fingerprint = digest(["diagnostic-record-v1", pin, run,
                           sorted(events, key=lambda e: e["request"]), result])
     if charges is not None:
         fingerprint = digest(["metered-diagnostic-v1", fingerprint, sorted(charges.items())])
+    if checked_material:
+        fingerprint = digest(["material-checked-v1", fingerprint])
     with store._tx() as conn:
         conn.execute("""CREATE TABLE IF NOT EXISTS diagnostic_rounds (
             round_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL)""")

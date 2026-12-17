@@ -288,3 +288,83 @@ def test_reusing_one_charge_rolls_back_new_events_and_charges(frozen, tmp_path):
         _meter(db, second, fresh, records, charges)
     last["charge_id"] = "corrected"
     assert _meter(db, second, fresh, records, charges)["recorded_now"]
+
+
+@pytest.fixture
+def materials(frozen):
+    from hashlib import sha256
+
+    def key(data):
+        return "sha256:" + sha256(data).hexdigest()
+
+    root, project, _, run = frozen
+    p = root / "suite.json"
+    raw = json.loads(p.read_text())
+    config = b"internal-config\x00"
+    bundles = {a: b"internal-package-" + a.encode() for a in ARMS}
+    raw.update(config=key(config), artifacts={a: key(v) for a, v in bundles.items()})
+    p.write_text(json.dumps(raw))
+    params = root, project, suite.preview(root, project)["seal"], run
+    rows = observations(params)
+    blobs = {key(v): v for v in bundles.values()}
+    evidence = {r["request"]: dict(request=r["request"], event=r["event"],
+                                   config=config, artifact=blobs[r["artifact"]]) for r in rows}
+    return params, rows, evidence
+
+
+def _checked(db, params, rows, evidence):
+    from npc.v3.store import SpineStore
+    records, charges = _sources(rows)
+    return suite.record_metered_diagnostic(
+        SpineStore(db), *params, answers(rows), read_execution=records.get,
+        read_charge=charges.get, read_material=evidence.get)
+
+
+def test_material_replay_is_private_and_idempotent(materials, tmp_path):
+    params, rows, evidence = materials
+    db = tmp_path / "db"
+    report = _checked(db, params, rows, evidence)
+    assert report["recorded_now"] and report["mode"] == "diagnostic"
+    assert not _checked(db, params, rows, evidence)["recorded_now"]
+    assert "internal-" not in json.dumps(report)
+    assert all(b"internal-" not in f.read_bytes() for f in tmp_path.glob("db*") if f.is_file())
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("request", "different"), ("event", "different"), ("artifact", b"old-version"),
+    ("config", b"old-config"), ("config", None), ("config", bytearray(b"internal-config\x00")),
+    ("artifact", "not bytes"), ("extra", True),
+])
+def test_material_drift_on_last_request_does_not_register(materials, tmp_path, field, bad):
+    params, rows, evidence = materials
+    original = evidence[rows[-1]["request"]]
+    evidence[rows[-1]["request"]] = {**original, field: bad}
+    db = tmp_path / "db"
+    with pytest.raises(ValueError, match="invalid_material"):
+        _checked(db, params, rows, evidence)
+    evidence[rows[-1]["request"]] = original
+    assert _checked(db, params, rows, evidence)["recorded_now"]
+
+
+def test_material_cannot_upgrade_an_existing_round(materials, tmp_path):
+    params, rows, evidence = materials
+    db = tmp_path / "db"
+    assert _meter(db, params, rows, *_sources(rows))["recorded_now"]
+    with pytest.raises(ValueError, match="conflicting_diagnostic_round"):
+        _checked(db, params, rows, evidence)
+
+
+def test_missing_material_and_label_only_plan_are_rejected(frozen, materials, tmp_path):
+    db = tmp_path / "db"
+    # The materials fixture replaced the original suite, so create a label-only plan last.
+    params, rows, _ = materials
+    with pytest.raises(ValueError, match="invalid_material"):
+        _checked(db, params, rows, {})
+    root, project, _, run = frozen
+    path = root / "suite.json"
+    plan = json.loads(path.read_text())
+    plan["artifacts"]["previous"] = "same-version"
+    path.write_text(json.dumps(plan))
+    params = root, project, suite.preview(root, project)["seal"], run
+    with pytest.raises(ValueError, match="invalid_material_pin"):
+        _checked(db, params, observations(params), {})
