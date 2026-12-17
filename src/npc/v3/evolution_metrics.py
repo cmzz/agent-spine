@@ -19,14 +19,9 @@ def _key(value):
     return isinstance(value, str) and 0 < len(value) <= 128 and value.strip() == value
 
 
-def compare(suite, pinned, observations):
-    """One paired, externally labelled binary challenge per case per arm.
-
-    True means a fault was detected. Null means a timeout, always incorrect.
-    A missing measurement is invalid, never silently free or a negative result.
-    """
-    if not isinstance(suite, dict) or digest(suite) != pinned:
-        raise ValueError("suite_drift")
+def validate_suite(suite):
+    if not isinstance(suite, dict):
+        raise ValueError("invalid_suite")
     if set(suite) != {"config", "cases", "max_micros", "timeout_ms", "artifacts"}:
         raise ValueError("invalid_suite")
     cases, artifacts = suite["cases"], suite["artifacts"]
@@ -39,6 +34,19 @@ def compare(suite, pinned, observations):
             or not all(_count(suite[k]) for k in ("max_micros", "timeout_ms"))
             or not suite["timeout_ms"]):
         raise ValueError("invalid_suite")
+    return suite
+
+
+def compare(suite, pinned, observations):
+    """One paired, externally labelled binary challenge per case per arm.
+
+    True means a fault was detected. Null means a timeout, always incorrect.
+    A missing measurement is invalid, never silently free or a negative result.
+    """
+    if not isinstance(suite, dict) or digest(suite) != pinned:
+        raise ValueError("suite_drift")
+    validate_suite(suite)
+    cases, artifacts = suite["cases"], suite["artifacts"]
     if type(observations) is not list or len(observations) != len(cases) * len(ARMS):
         raise ValueError("incomplete_matrix")
     totals = {a: dict.fromkeys(_METRICS, 0) for a in ARMS}

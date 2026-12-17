@@ -36,3 +36,27 @@ npc learn --db "$DB" compose --repo "$REPO" --candidate "$ID" \
 ## 发布前还需验证
 
 [5.0 设计和试验](../openspec/changes/spine-5-0/design.md)列出四组对照、受限代码执行、跨宿主试用、撤销和持续观测。当前的生成器按验证过的类别组合规则，任意源码生成、自动晋级和全局安装仍未开放。离线预览不留下需要卸载的插件。
+
+## 在独立评测端复核四组结果
+
+在项目目录之外的私有目录准备 `suite.json` 与 `tasks.json`。下面是最小合成样本，费用按每组微美元计算。
+
+```json
+{"config":"fixture-1","max_micros":20,"timeout_ms":500,"artifacts":{"none":"empty-v1","previous":"old-v1","skill":"new-v1","skill_tool":"tool-v1"},"cases":{"a":false,"b":true}}
+```
+
+```json
+{"a":"请求完成一次，回执一份。","b":"请求完成两次，回执一份。"}
+```
+
+```python
+from npc.v3 import evolution_suite as evaluation
+
+plan = evaluation.preview(private_dir, project_dir)
+pin = plan["seal"]  # 由独立评测端留存
+tickets = evaluation.tickets(private_dir, project_dir, pin)
+# 独立执行端每次只拿一张任务单。测量并收齐回执后再统计。
+report = evaluation.report(private_dir, project_dir, pin, receipts)
+```
+
+每张回执复制任务单的 `request`、`artifact`、`config`，另记 `answer`（发现问题时为 true，超时为 null）、`errors`、`cost_micros` 与 `ms`（均为非负整数）。仅在评测端汇总。接口不会发起付费请求、替调用方保管摘要、认证执行者或改变生效版本。示例已公开，仅供回归。
