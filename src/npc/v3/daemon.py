@@ -3846,19 +3846,35 @@ def run_daemon(
     max_replans: int = 3,
     use_worktree: bool = True,
     sleep_fn: Callable[[float], None] = time.sleep,
+    on_failure: Callable[[dict[str, Any]], None] | None = None,
 ) -> list[dict[str, Any]]:
-    """Run the autonomous daemon loop across active goals (or one target goal)."""
+    """Schedule independent goals and report failures even in a never-ending run."""
+    results: list[dict[str, Any]] = []
+    max_results_buffer = 200
+
+    def record(result: dict[str, Any]) -> None:
+        # Older tick implementations report some configuration failures as
+        # successful control flow. They still prevented the requested work.
+        if result.get("action") == "config_error":
+            result = {**result, "ok": False}
+        results.append(result)
+        if len(results) > max_results_buffer:
+            del results[:-max_results_buffer]
+        if result.get("ok") is False and on_failure is not None:
+            on_failure(result)
+
     # On startup, reconcile ALL goals (including terminal verified/paused goals) so any
     # crash between SQLite checkpoint promotion and git goal_branch update-ref heals immediately.
     startup_ids = [goal_id] if goal_id else [g["goal_id"] for g in store.list_goals()]
     for gid in startup_ids:
         try:
             reconcile_goal(store, gid, oracle_runner=oracle_fn, profiles=profiles, dispatch_fn=dispatch_fn)
-        except Exception:
-            pass
+        except Exception as exc:
+            # A paused goal may never receive a tick, so report this now.
+            # Exception messages can contain private paths or provider data.
+            record({"ok": False, "goal_id": gid, "action": "reconcile_exception",
+                    "error": type(exc).__name__})
 
-    results: list[dict[str, Any]] = []
-    max_results_buffer = 200
     tick = 0
     while max_ticks is None or tick < max_ticks:
         tick += 1
@@ -3892,10 +3908,9 @@ def run_daemon(
                     use_worktree=use_worktree,
                 )
             except Exception as exc:
-                res = {"ok": False, "goal_id": gid, "action": "tick_exception", "error": str(exc)}
-            results.append(res)
-            if len(results) > max_results_buffer:
-                del results[:-max_results_buffer]
+                res = {"ok": False, "goal_id": gid, "action": "tick_exception",
+                       "error": type(exc).__name__}
+            record(res)
             act = res.get("action")
             if act in ("promoted", "verified", "replanned", "rejected", "worker_failed", "goal_verified"):
                 made_progress = True

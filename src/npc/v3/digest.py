@@ -1,4 +1,4 @@
-"""Spine 3.2 executive digest and read-only loopback dashboard."""
+"""Spine executive digest and read-only loopback dashboard."""
 from __future__ import annotations
 
 import html
@@ -9,13 +9,27 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from npc import __version__
 from . import oracle, policy, series
 from .store import NotFoundError, SpineStore
 
 
-def _safe_attempt_projection(att: dict[str, Any]) -> dict[str, Any]:
-    """Whitelist safe fields for digest/API projection (never expose lease_token or raw paths)."""
+_LEASED = {"reserved", "running", "verifying"}
+
+
+def _safe_attempt_projection(att: dict[str, Any], now: float) -> dict[str, Any]:
+    """Preserve the recorded status. Only reconciliation can close an expired lease."""
+    lease = {}
+    if att["status"] in _LEASED:
+        expiry = att["lease_expires_at"]
+        lease = {
+            "lease_expires_at": expiry,
+            "health": "lease_expired" if expiry <= now else "lease_current",
+        }
+        if att["status"] != "verifying":
+            lease["dispatch_deadline"] = att.get("dispatch_deadline")
     return {
+        **lease,
         "attempt_id": att["attempt_id"],
         "task_id": att["task_id"],
         "provider": att["provider"],
@@ -57,7 +71,7 @@ class _Snapshot(SpineStore):
         return nullcontext(self.conn)
 
 
-def _summary(goal, tasks, attempts, checkpoints, approvals):
+def _summary(goal, tasks, attempts, checkpoints, approvals, now):
     current = checkpoints[-1]["commit_sha"] if checkpoints else goal["base_sha"]
     contract = goal["contract"]
     required = set(contract["scenario_ids"]) if contract else set()
@@ -82,9 +96,12 @@ def _summary(goal, tasks, attempts, checkpoints, approvals):
         if scope == "final" and (goal["final"] or {}).get("attempt_id") == att["attempt_id"]:
             final = True
         if att.get("evidence_review") and not review:
-            reviewed = _safe_attempt_projection(att)["review"]
+            reviewed = _safe_attempt_projection(att, now)["review"]
             review = reviewed.get("status")
     verified = goal["phase"] == "verified" and (final if contract else bool(current))
+    # Use all attempts, not just the newest 20 shown in the activity feed.
+    expiries = [a["lease_expires_at"] for a in attempts if a["status"] in _LEASED]
+    expired = sum(expiry <= now for expiry in expiries)
     waiting = goal["wait_kind"]
     if approvals:
         action = "approval_required"
@@ -98,6 +115,8 @@ def _summary(goal, tasks, attempts, checkpoints, approvals):
         action = waiting
     elif contract and not goal["start_key"]:
         action = "confirm_plan"
+    elif expired:
+        action = "reconcile"
     elif goal["generator_profile"] == "zcode":
         action = "handoff"
     else:
@@ -109,11 +128,12 @@ def _summary(goal, tasks, attempts, checkpoints, approvals):
         "missing": sorted(required - proof.keys()), "proof": proof,
         "baseline": (goal["baseline"] or {}).get("metric_value"), "target": goal["target_metric"],
         "next_action": action, "wake_at": goal["wake_at"], "reason": goal["blocked_message"],
+        "expired_leases": expired, "lease_expires_at": min(expiries, default=None),
         "verification": ("accepted" if verified else "incomplete") if contract else "legacy_unbound",
         "model_review": "disabled" if goal["verifier_review_mode"] == "off" else (review or "not_reviewed"),
         "review_result": reviewed, "release": "not_authorized",
         "elapsed_sec": max(0, int((goal["updated_at"] if goal["phase"] in ("verified", "aborted")
-                                    else time.time()) - goal["created_at"])),
+                                    else now) - goal["created_at"])),
     }
 
 
@@ -125,8 +145,9 @@ def _snapshot(store, goal_id):
     approvals = store.list_approvals(goal_id, status="pending")
     falsified = store.list_evidence(goal_id, kind="falsified_route", limit=10)
     records = store.list_attempts(goal_id)
-    summary = _summary(goal, {t["task_id"]: t for t in tasks}, records, checkpoints, approvals)
-    attempts = [_safe_attempt_projection(a) for a in records[:20]]
+    now = time.time()
+    summary = _summary(goal, {t["task_id"]: t for t in tasks}, records, checkpoints, approvals, now)
+    attempts = [_safe_attempt_projection(a, now) for a in records[:20]]
     events = [{"kind": ev["kind"], "at": ev["created_at"], "host": ev["payload"].get("host"),
                **({"change": ev["payload"]} if ev["kind"] == "goal.worker_changed" else {})}
               for ev in store.list_events(goal_id) if ev["kind"].startswith(("host.", "goal.", "approval."))]
@@ -154,15 +175,22 @@ def _snapshot(store, goal_id):
     }
 
 
+def _lease_notice(summary: dict[str, Any]) -> str:
+    expiry = summary["lease_expires_at"]
+    if expiry is None:
+        return ""
+    state = f"{summary['expired_leases']} expired" if summary["expired_leases"] else "current"
+    return f"Lease · {state} · earliest expiry {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(expiry))}"
+
+
 def render_digest_markdown(store: SpineStore, goal_id: str) -> str:
     d = build_digest_data(store, goal_id)
     g = d["goal"]
     b = d["budget"]
     s = d["summary"]
     history = (g["contract"] or {}).get("series")
-    version = "4.0" if history else "3.2" if g["contract"] else "3.0"
     lines = [
-        f"# Spine {version} Executive Digest — {g['title']}",
+        f"# Spine {__version__} Executive Digest — {g['title']}",
         "",
         f"- **Goal ID**: `{g['goal_id']}` (rev `{g['revision']}`) | **Phase**: `{g['phase']}`",
         f"- **Scope** {s['scope']} · current {s['current_sha']} · delivery {s['delivery_sha']}",
@@ -177,6 +205,8 @@ def render_digest_markdown(store: SpineStore, goal_id: str) -> str:
         "",
         "## Task Summary",
     ]
+    if notice := _lease_notice(s):
+        lines.insert(4, "- " + notice)
     if history:
         lines.insert(3, "- **Changes** " + " → ".join(history["changes"]))
     for st, cnt in sorted(d["task_counts"].items()):
@@ -242,9 +272,8 @@ def render_dashboard_html(store: SpineStore, goal_id: str | None = None) -> str:
     elif goals:
         selected = build_digest_data(store, goals[0]["goal_id"])
 
-    version = "3.2" if not selected or selected["goal"]["contract"] else "3.0"
     if selected is None:
-        body = "<p>No Spine 3.2 goals yet. Run <code>npc goal create ...</code> to start.</p>"
+        body = "<p>No Spine goals yet. Run <code>npc goal create ...</code> to start.</p>"
     else:
         g = selected["goal"]
         b = selected["budget"]
@@ -252,6 +281,8 @@ def render_dashboard_html(store: SpineStore, goal_id: str | None = None) -> str:
         trace = html.escape(json.dumps({"elapsed_sec": s["elapsed_sec"], "history": selected["history"],
             "attempts": selected["recent_attempts"], "evidence": s["proof"]}, ensure_ascii=False, indent=2))
         chart = _render_svg_chart(selected["checkpoints"])
+        notice = _lease_notice(s)
+        lease_html = f"<p>{html.escape(notice)}</p>" if notice else ""
         tasks_rows = "".join(
             f"<tr><td><code>{html.escape(t['task_id'])}</code></td>"
             f"<td>{html.escape(t['subject'])}</td>"
@@ -278,6 +309,7 @@ def render_dashboard_html(store: SpineStore, goal_id: str | None = None) -> str:
           <div class='card'>
             <h3>Budget Ledger</h3>
             <p>Committed ${b['total_committed_usd']:.6f} · Reserved ${b['total_reserved_usd']:.6f}</p>
+            {lease_html}
             <p>Next {html.escape(s['next_action'])} · wake {s['wake_at']} · {html.escape(s['reason'] or '')}</p>
             <p class='big'>${b['total_used_usd']:.4f} <span class='meta'>/ ${b['total_budget_usd']:.2f} total</span></p>
             <p class='meta'>Today ({b['utc_day']}): ${b['today_used_usd']:.4f} / ${b['daily_budget_usd']:.2f}</p>
@@ -293,7 +325,7 @@ def render_dashboard_html(store: SpineStore, goal_id: str | None = None) -> str:
         """
 
     return f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Spine {version} Mission Control</title>
+<html lang="en"><head><meta charset="utf-8"><title>Spine {__version__} Mission Control</title>
 <style>
 body{{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f5f5f7;color:#1d1d1f;margin:0;padding:24px}}
 pre,code{{white-space:pre-wrap;overflow-wrap:anywhere}}\n.wrap{{max-width:980px;margin:0 auto}}
@@ -306,7 +338,7 @@ pre,code{{white-space:pre-wrap;overflow-wrap:anywhere}}\n.wrap{{max-width:980px;
 table{{width:100%;border-collapse:collapse;font-size:13px}}
 th,td{{text-align:left;padding:8px;border-bottom:1px solid #eee}}
 </style></head><body><div class="wrap">
-<h1>Spine {version} · Mission Control</h1>{body}
+<h1>Spine {__version__} · Mission Control</h1>{body}
 </div></body></html>"""
 
 
