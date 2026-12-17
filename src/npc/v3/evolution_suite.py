@@ -79,6 +79,18 @@ def tickets(directory, repo, pin, run):
     ]
 
 
+def _answers(receipts, mapping):
+    answers = {}
+    for receipt in receipts:
+        if (type(receipt) is not dict or set(receipt) != {"request", "answer"}
+                or type(receipt["request"]) is not str or receipt["request"] not in mapping
+                or receipt["request"] in answers
+                or (receipt["answer"] is not None and type(receipt["answer"]) is not bool)):
+            raise ValueError("invalid_receipt")
+        answers[receipt["request"]] = receipt["answer"]
+    return answers
+
+
 def report(directory, repo, pin, run, receipts, *, measurements):
     """Pair answers to independent collector events. Neither source chooses a label.
 
@@ -90,14 +102,7 @@ def report(directory, repo, pin, run, receipts, *, measurements):
     if any(type(batch) is not list or len(batch) != len(mapping)
            for batch in (receipts, measurements)):
         raise ValueError("incomplete_matrix")
-    answers = {}
-    for receipt in receipts:
-        if (type(receipt) is not dict or set(receipt) != {"request", "answer"}
-                or type(receipt["request"]) is not str or receipt["request"] not in mapping
-                or receipt["request"] in answers
-                or (receipt["answer"] is not None and type(receipt["answer"]) is not bool)):
-            raise ValueError("invalid_receipt")
-        answers[receipt["request"]] = receipt["answer"]
+    answers = _answers(receipts, mapping)
 
     recorded = set()
     fields = {"event", "request", "answer", "artifact", "config", "errors", "cost_micros", "ms"}
@@ -128,9 +133,55 @@ def record_diagnostic(store, directory, repo, pin, run, receipts, *, measurement
         raise ValueError("incomplete_matrix")
     events = [m.copy() if type(m) is dict else m for m in measurements]
     result = report(directory, repo, pin, run, receipts, measurements=events)
+    return _register(store, pin, run, events, result)
+
+
+def record_metered_diagnostic(store, directory, repo, pin, run, receipts, *,
+                               read_execution, read_charge):
+    """Evaluator only. Read separate final records by planned request, never by runner input.
+
+    The embedding evaluator must authenticate both readers. A charge is the
+    final aggregate for one request including retries, in integer micro-USD.
+    A timeout still needs a finalized charge. This grants no trial credit.
+    """
+    planned = tickets(directory, repo, pin, run)
+    if type(receipts) is not list or len(receipts) != len(planned):
+        raise ValueError("incomplete_matrix")
+    replies = [r.copy() if type(r) is dict else r for r in receipts]
+    _answers(replies, {t["request"] for t in planned})
+    events, charges = [], {}
+    for ticket in planned:
+        request = ticket["request"]
+        row = read_execution(request)
+        if (type(row) is not dict
+                or set(row) != {"request", "event", "config", "artifact", "answer", "errors", "ms"}
+                or any(row[k] != ticket[k] for k in ("request", "config", "artifact"))):
+            raise ValueError("invalid_execution_record")
+        event = row.copy()
+        invoice = read_charge(request)
+        if (type(invoice) is not dict
+                or set(invoice) != {"request", "event", "charge_id", "currency", "final", "cost_micros"}
+                or invoice["request"] != request or invoice["event"] != event["event"]
+                or invoice["currency"] != "USD" or invoice["final"] is not True):
+            raise ValueError("invalid_charge_record")
+        charge = invoice["charge_id"]
+        if (type(charge) is not str or not charge or len(charge) > 128
+                or charge.strip() != charge or charge in charges):
+            raise ValueError("invalid_charge_id")
+        charges[charge] = request
+        events.append({**event, "cost_micros": invoice["cost_micros"]})
+    # Re-check pinned files after all external reads. The existing scorer
+    # validates types, event uniqueness, answers, timeouts and cost bounds.
+    result = report(directory, repo, pin, run, replies, measurements=events)
+    return _register(store, pin, run, events, result, charges=charges)
+
+
+def _register(store, pin, run, events, result, *, charges=None):
     round_id = digest(["diagnostic-round-v1", run])
     fingerprint = digest(["diagnostic-record-v1", pin, run,
                           sorted(events, key=lambda e: e["request"]), result])
+    if charges is not None:
+        fingerprint = digest(["metered-diagnostic-v1", fingerprint, sorted(charges.items())])
     with store._tx() as conn:
         conn.execute("""CREATE TABLE IF NOT EXISTS diagnostic_rounds (
             round_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL)""")
@@ -150,4 +201,14 @@ def record_diagnostic(store, directory, repo, pin, run, receipts, *, measurement
                 (token, round_id))
             if added.rowcount != 1:
                 raise ValueError("diagnostic_event_reused")
+        if charges is not None:
+            conn.execute("""CREATE TABLE IF NOT EXISTS diagnostic_charges (
+                charge_id TEXT PRIMARY KEY, round_id TEXT NOT NULL REFERENCES diagnostic_rounds(round_id))""")
+            for charge in sorted(charges):
+                token = digest(["diagnostic-charge-v1", charge])
+                added = conn.execute(
+                    "INSERT INTO diagnostic_charges VALUES (?,?) ON CONFLICT(charge_id) DO NOTHING",
+                    (token, round_id))
+                if added.rowcount != 1:
+                    raise ValueError("diagnostic_charge_reused")
     return {**result, "recorded_now": True}

@@ -198,3 +198,93 @@ def test_cross_round_event_conflict_rolls_back_every_insert(frozen, tmp_path):
         _record_at(db, second, bad)
     assert _record_at(db, second, fresh)["recorded_now"]
     assert not _record_at(db, frozen, rows)["recorded_now"]
+
+
+def _sources(rows):
+    records, charges = {}, {}
+    for i, row in enumerate(rows):
+        record = row.copy()
+        cost = record.pop("cost_micros")
+        records[row["request"]] = record
+        charges[row["request"]] = dict(
+            request=row["request"], event=row["event"], final=True, currency="USD",
+            charge_id=f"invoice-private-{i}", cost_micros=cost)
+    return records, charges
+
+
+def _meter(db, frozen, rows, records, charges):
+    from npc.v3.store import SpineStore
+    return suite.record_metered_diagnostic(
+        SpineStore(db), *frozen, answers(rows), read_execution=records.get, read_charge=charges.get)
+
+
+def test_independent_final_charge_and_timeout_replay(frozen, tmp_path):
+    db = tmp_path / "meter.db"
+    rows = observations(frozen)
+    rows[0].update(answer=None, cost_micros=0)
+    records, charges = _sources(rows)
+    charges[rows[0]["request"]]["cost_micros"] = 29
+    first = _meter(db, frozen, rows, records, charges)
+    assert first["mode"] == "diagnostic" and first["recorded_now"]
+    assert sum(a["cost_micros"] for a in first["arms"].values()) == 50
+    assert sum(a["timeouts"] for a in first["arms"].values()) == 1
+    assert not _meter(db, frozen, rows[::-1], records, charges)["recorded_now"]
+    assert b"invoice-private" not in db.read_bytes()
+    assert "invoice-private" not in json.dumps(first)
+    rows[0]["cost_micros"] = 29
+    with pytest.raises(ValueError, match="conflicting_diagnostic_round"):
+        _record_at(db, frozen, rows)
+    charges[rows[0]["request"]]["charge_id"] = "substitute"
+    with pytest.raises(ValueError, match="conflicting_diagnostic_round"):
+        _meter(db, frozen, rows, records, charges)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("request", "other"), ("event", "other"), ("currency", "EUR"), ("final", 1),
+    ("final", False), ("cost_micros", True), ("cost_micros", None), ("cost_micros", -1),
+    ("charge_id", ""), ("charge_id", "invoice-private-1"), ("extra", True),
+])
+def test_unconfirmed_or_mismatched_charge_never_counts(frozen, tmp_path, field, value):
+    rows = observations(frozen)
+    records, charges = _sources(rows)
+    charges[rows[0]["request"]][field] = value
+    with pytest.raises(ValueError):
+        _meter(tmp_path/"db", frozen, rows, records, charges)
+    assert _meter(tmp_path/"db", frozen, rows, *_sources(rows))["recorded_now"]
+
+
+@pytest.mark.parametrize("field", ["config", "artifact", "request", "cost_micros"])
+def test_execution_cannot_choose_billing_or_relabel(frozen, tmp_path, field):
+    rows = observations(frozen)
+    records, charges = _sources(rows)
+    records[rows[0]["request"]][field] = "other"
+    with pytest.raises(ValueError, match="invalid_execution_record"):
+        _meter(tmp_path/"db", frozen, rows, records, charges)
+
+
+def test_unplanned_receipts_cannot_direct_lookups(frozen, tmp_path):
+    from npc.v3.store import SpineStore
+    calls = []
+    rows = observations(frozen)
+    rows[0]["request"] = "other"
+    with pytest.raises(ValueError, match="invalid_receipt"):
+        suite.record_metered_diagnostic(SpineStore(tmp_path/"db"), *frozen, answers(rows),
+                                         read_execution=calls.append, read_charge=calls.append)
+    assert calls == []
+
+
+def test_reusing_one_charge_rolls_back_new_events_and_charges(frozen, tmp_path):
+    db = tmp_path / "db"
+    rows = observations(frozen)
+    assert _meter(db, frozen, rows, *_sources(rows))["recorded_now"]
+    second = (*frozen[:3], suite.preview(*frozen[:2])["run"])
+    fresh = [dict(row, event="fresh-" + row["event"]) for row in observations(second)]
+    records, charges = _sources(fresh)
+    for v in charges.values():
+        v["charge_id"] = "new-" + v["charge_id"]
+    last = charges[fresh[-1]["request"]]
+    last["charge_id"] = "invoice-private-0"
+    with pytest.raises(ValueError, match="diagnostic_charge_reused"):
+        _meter(db, second, fresh, records, charges)
+    last["charge_id"] = "corrected"
+    assert _meter(db, second, fresh, records, charges)["recorded_now"]
