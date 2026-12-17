@@ -20,7 +20,7 @@ def test_codex_manifest_and_native_skills_exist():
     )
     assert manifest["name"] == "agent-spine"
     assert manifest["skills"] == "./skills/"
-    for name in ("spine-run", "spine-spec", "spine-analyze"):
+    for name in ("spine-run", "spine-spec", "spine-analyze", "spine-goal"):
         skill = PLUGIN_ROOT / "skills" / name / "SKILL.md"
         assert skill.is_file()
         text = skill.read_text(encoding="utf-8")

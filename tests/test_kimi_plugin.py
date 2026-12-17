@@ -20,7 +20,7 @@ from npc import session as _session
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_ROOT = REPO_ROOT / "plugins" / "agent-spine"
 
-_SKILL_NAMES = ("spine-run", "spine-spec", "spine-analyze")
+_SKILL_NAMES = ("spine-run", "spine-spec", "spine-analyze", "spine-goal")
 
 _SELECTION_RULE_SUBSTRING = (
     "MUST NOT read, follow, or otherwise apply any mapping table headed with "

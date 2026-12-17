@@ -1,12 +1,12 @@
 {
   "name": "agent-spine",
-  "version": "1.12.0",
-  "description": "Native Kimi Code carrier for the agent-spine run, spec, and analysis workflows.",
+  "version": "4.2.0",
+  "description": "Shared OpenSpec goals, independent verification, and existing run, spec and analysis workflows.",
   "author": {
     "name": "alpha"
   },
-  "homepage": "https://github.com/winewei/agent-spine",
-  "repository": "https://github.com/winewei/agent-spine",
+  "homepage": "https://github.com/cmzz/agent-spine",
+  "repository": "https://github.com/cmzz/agent-spine",
   "license": "MIT",
   "interface": {
     "displayName": "Agent Spine",

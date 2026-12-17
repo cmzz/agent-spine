@@ -1,12 +1,12 @@
 {
   "name": "agent-spine",
-  "version": "1.12.0",
-  "description": "Native Codex carrier for the agent-spine run, spec, and analysis workflows.",
+  "version": "4.2.0",
+  "description": "Shared OpenSpec goals, independent verification, and existing run, spec and analysis workflows.",
   "author": {
     "name": "alpha"
   },
-  "homepage": "https://github.com/winewei/agent-spine",
-  "repository": "https://github.com/winewei/agent-spine",
+  "homepage": "https://github.com/cmzz/agent-spine",
+  "repository": "https://github.com/cmzz/agent-spine",
   "license": "MIT",
   "interface": {
     "displayName": "Agent Spine",
@@ -14,7 +14,7 @@
     "longDescription": "Carries the existing agent-spine knowledge and deterministic npc lifecycle into Codex. Codex-generated code and specs are reviewed by Claude.",
     "developerName": "alpha",
     "category": "Developer Tools",
-    "defaultPrompt": "Use an Agent Spine skill to run, specify, or analyze this project.",
+    "defaultPrompt": "Use Agent Spine to create or inspect a goal, run, specify, or analyze this project.",
     "capabilities": [
       "skills",
       "hooks",

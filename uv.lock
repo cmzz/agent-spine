@@ -147,7 +147,7 @@ wheels = [
 
 [[package]]
 name = "npc"
-version = "1.7.1"
+version = "4.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "jsonschema" },
