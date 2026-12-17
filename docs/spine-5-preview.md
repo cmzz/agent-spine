@@ -57,11 +57,14 @@ pin = plan["seal"]  # 由独立评测端留存
 run = plan["run"]  # 每轮重新 preview，同一轮重放沿用原 run
 tickets = evaluation.tickets(private_dir, project_dir, pin, run)
 # 独立执行端每次只拿一张任务单。测量并收齐回执后再统计。
-report = evaluation.report(private_dir, project_dir, pin, run, receipts,
-                          measurements=collector_events)
+# 纯计算用 report。需要跨进程去重时，由评测端使用同一个专用库。
+from npc.v3.store import SpineStore
+store = SpineStore(evaluator_db)
+report = evaluation.record_diagnostic(store, private_dir, project_dir, pin, run,
+                                      receipts, measurements=collector_events)
 ```
 
-执行端只交回 `request` 和 `answer`（发现问题为 true，超时为 null）。独立采集端提供相同请求的 `request`、`answer`、本轮唯一的执行记录标识 `event`、观测到的 `artifact` 和 `config`、`errors`、`cost_micros` 与 `ms`（后三项为非负整数）。两份输入都必须逐项齐全，可乱序。不能把执行端自报的数据复制到采集记录。评测端必须另存本轮 `run` 和原始证据，同一轮重算仍然只算一次试验。旧版离线单据缺少场次关联，不可直接复用。仅在评测端汇总。接口不会发起付费请求、替调用方保管摘要、认证执行者或改变生效版本。示例已公开，仅供回归。
+执行端只交回 `request` 和 `answer`（发现问题为 true，超时为 null）。独立采集端提供相同请求的 `request`、`answer`、本轮唯一的执行记录标识 `event`、观测到的 `artifact` 和 `config`、`errors`、`cost_micros` 与 `ms`（后三项为非负整数）。两份输入都必须逐项齐全，可乱序。不能把执行端自报的数据复制到采集记录。评测端必须另存本轮 `run` 和原始证据，登记接口在同一库内仅首次写入返回 `recorded_now=True`。同场次乱序重放返回 False。改动已登记材料或跨场次使用同一事件会整体回滚。采集端要保证事件编号在该库内全局唯一且可重放。库中仅追加摘要，原始记录仍由评测端保管。离线登记不计入正式试验。旧版离线单据缺少场次关联，不可直接复用。仅在评测端汇总。接口不会发起付费请求、替调用方保管摘要、认证执行者或改变生效版本。示例已公开，仅供回归。
 
 ## 一个请求收到多次回复
 

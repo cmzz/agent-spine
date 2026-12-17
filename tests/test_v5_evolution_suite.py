@@ -139,3 +139,62 @@ def test_unpaired_collector_evidence_is_incomplete(frozen, bad):
         del rows[0]["cost_micros"]
     with pytest.raises(ValueError):
         suite.report(*frozen, replies, measurements=rows)
+
+
+def _record_at(db, frozen, rows):
+    from npc.v3.store import SpineStore
+    return suite.record_diagnostic(SpineStore(db), *frozen, answers(rows), measurements=rows)
+
+
+def test_record_is_atomic_across_processes_and_retains_no_raw_records(frozen, tmp_path):
+    import multiprocessing
+    import sqlite3
+    from concurrent.futures import ProcessPoolExecutor
+
+    db = tmp_path / "diagnostics.db"
+    rows = observations(frozen)
+    with ProcessPoolExecutor(max_workers=2, mp_context=multiprocessing.get_context("spawn")) as pool:
+        left = pool.submit(_record_at, db, frozen, rows)
+        right = pool.submit(_record_at, db, frozen, rows[::-1])
+        results = [job.result(timeout=30) for job in (left, right)]
+    assert sorted(r.pop("recorded_now") for r in results) == [False, True]
+    assert results[0] == results[1] == suite.report(*frozen, answers(rows), measurements=rows)
+    assert not _record_at(db, frozen, rows)["recorded_now"]
+    conn = sqlite3.connect(db)
+    try:
+        rounds = conn.execute("SELECT * FROM diagnostic_rounds").fetchall()
+        events = conn.execute("SELECT * FROM diagnostic_events").fetchall()
+    finally:
+        conn.close()
+    assert len(rounds) == 1 and len(events) == 8
+    assert all(len(k) == 64 for pair in rounds + events for k in pair)
+    assert all(event[1] == rounds[0][0] for event in events)
+    assert all(item not in str(rounds + events) for item in
+               (rows[0]["event"], rows[0]["request"], frozen[3], "example one"))
+
+
+@pytest.mark.parametrize("field,change", [("ms", 18), ("cost_micros", 10), ("event","rebound"),
+                                           ("errors", 2), ("answer", None)])
+def test_same_round_cannot_be_rewritten(frozen, tmp_path, field, change):
+    db = tmp_path / "evaluator.db"
+    rows = observations(frozen)
+    assert _record_at(db, frozen, rows)["recorded_now"]
+    modified = [dict(rows[0], **{field: change}), *rows[1:]]
+    with pytest.raises(ValueError, match="conflicting_diagnostic_round"):
+        _record_at(db, frozen, modified)
+    assert not _record_at(db, frozen, rows)["recorded_now"]
+
+
+def test_cross_round_event_conflict_rolls_back_every_insert(frozen, tmp_path):
+    db = tmp_path / "evaluator.db"
+    rows = observations(frozen)
+    with pytest.raises(ValueError, match="incomplete_matrix"):
+        _record_at(db, frozen, rows[:-1])
+    assert _record_at(db, frozen, rows)["recorded_now"]
+    second = (*frozen[:3], suite.preview(*frozen[:2])["run"])
+    fresh = [dict(row, event="fresh-" + row["event"]) for row in observations(second)]
+    bad = [*fresh[:-1], dict(fresh[-1], event=rows[0]["event"])]
+    with pytest.raises(ValueError, match="diagnostic_event_reused"):
+        _record_at(db, second, bad)
+    assert _record_at(db, second, fresh)["recorded_now"]
+    assert not _record_at(db, frozen, rows)["recorded_now"]

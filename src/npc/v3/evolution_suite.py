@@ -114,3 +114,40 @@ def report(directory, repo, pin, run, receipts, *, measurements):
         arm, case = mapping.pop(request)
         rows.append({**{k: record[k] for k in fields - {"event"}}, "arm": arm, "case": case})
     return {**compare(plan, digest(plan), rows), "seal": pin}
+
+
+def record_diagnostic(store, directory, repo, pin, run, receipts, *, measurements):
+    """Atomically register a complete offline matrix in the evaluator's store.
+
+    Event IDs must be stable across rounds and unique within this store. Only
+    digests are retained. No identity attestation, budget debit or trial credit.
+    """
+    # Validate and fingerprint the same snapshot. report() checks that each
+    # answer matches exactly one event, so the events bind both input streams.
+    if type(measurements) is not list:
+        raise ValueError("incomplete_matrix")
+    events = [m.copy() if type(m) is dict else m for m in measurements]
+    result = report(directory, repo, pin, run, receipts, measurements=events)
+    round_id = digest(["diagnostic-round-v1", run])
+    fingerprint = digest(["diagnostic-record-v1", pin, run,
+                          sorted(events, key=lambda e: e["request"]), result])
+    with store._tx() as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS diagnostic_rounds (
+            round_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS diagnostic_events (
+            event_id TEXT PRIMARY KEY, round_id TEXT NOT NULL REFERENCES diagnostic_rounds(round_id))""")
+        prior = conn.execute("SELECT fingerprint FROM diagnostic_rounds WHERE round_id=?",
+                             (round_id,)).fetchone()
+        if prior is not None:
+            if prior["fingerprint"] != fingerprint:
+                raise ValueError("conflicting_diagnostic_round")
+            return {**result, "recorded_now": False}
+        conn.execute("INSERT INTO diagnostic_rounds VALUES (?,?)", (round_id, fingerprint))
+        for event in events:
+            token = digest(["diagnostic-event-v1", event["event"]])
+            added = conn.execute(
+                "INSERT INTO diagnostic_events VALUES (?,?) ON CONFLICT(event_id) DO NOTHING",
+                (token, round_id))
+            if added.rowcount != 1:
+                raise ValueError("diagnostic_event_reused")
+    return {**result, "recorded_now": True}
