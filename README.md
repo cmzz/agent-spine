@@ -2,7 +2,7 @@
 
 用 OpenSpec 定义要交付的行为，用 Git 隔离执行过程，用独立验收决定哪次提交可以交付。宿主负责提出目标和授权，执行端选择实现路径。命令行工具 `npc` 保存任务、预算和证据，支持在聊天结束或进程重启后继续同一个目标。
 
-**4.2.1** · [安装与升级](INSTALL.md) · [发布说明](docs/release-4.2.1.md) · [项目路线](docs/roadmap.md) · [CLI 契约](docs/cli.md)
+**4.2.2** · [安装与升级](INSTALL.md) · [发布说明](docs/release-4.2.2.md) · [项目路线](docs/roadmap.md) · [CLI 契约](docs/cli.md)
 
 ## 从哪里开始
 

@@ -43,7 +43,9 @@ def validate_parent_evidence(conn: sqlite3.Connection, parent: dict) -> None:
         raise ConflictError("invalid parent base")
     final = parent["phase"] == "verified"
     if final:
-        evidence = parent["final"] or {}
+        evidence = parent["final"]
+        if not isinstance(evidence, dict) or not isinstance(evidence.get("attempt_id"), str):
+            raise ConflictError("parent verification no longer valid")
     else:
         checkpoint = conn.execute(
             """SELECT attempt_id, receipt_json FROM checkpoints
@@ -57,20 +59,22 @@ def validate_parent_evidence(conn: sqlite3.Connection, parent: dict) -> None:
             "receipt": json.loads(checkpoint["receipt_json"]),
         }
     row = conn.execute(
-        """SELECT a.oracle_receipt_json, t.scenario_ids_json
+        """SELECT a.attempt_id, a.status, a.rejection_reason, a.base_commit, a.candidate_commit,
+                  a.oracle_receipt_json, t.scenario_ids_json, t.kind, t.description, t.status AS task_status
            FROM attempts a JOIN tasks t ON a.task_id=t.task_id AND a.goal_id=t.goal_id
            WHERE a.goal_id=? AND a.attempt_id=? AND a.status='verified'
              AND a.rejection_reason IS NULL AND a.candidate_commit=?
              AND t.status='verified' AND (t.kind='final')=?""",
         (gid, evidence.get("attempt_id"), sha, final),
     ).fetchone()
-    receipt = evidence.get("receipt")
-    if (
-        not row
-        or not isinstance(receipt, dict)
-        or receipt.get("passed") is not True
-        or json.loads(row["oracle_receipt_json"] or "null") != receipt
-    ):
+    if not row:
+        raise ConflictError("parent verification no longer valid")
+    receipt = json.loads(row["oracle_receipt_json"] or "null")
+    if final:
+        task = {"kind": row["kind"], "description": row["description"], "status": row["task_status"]}
+        if not oracle.final_bound(parent, task, {**row, "oracle_receipt": receipt}, sha):
+            raise ConflictError("parent verification no longer valid")
+    elif not isinstance(receipt, dict) or receipt.get("passed") is not True or receipt != evidence["receipt"]:
         raise ConflictError("parent verification no longer valid")
     oracle.validate_receipt(
         contract,

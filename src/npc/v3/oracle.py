@@ -433,6 +433,26 @@ def validate_receipt(
         raise ValueError("oracle_result_mismatch")
 
 
+def final_bound(goal: dict, task: dict, attempt: dict, current: str) -> bool:
+    """Check the persisted links in addition to validate_receipt's Oracle checks."""
+    final = goal.get("final")
+    receipt = attempt.get("oracle_receipt")
+    if not (
+        goal["phase"] == task["status"] == attempt["status"] == "verified"
+        and task["kind"] == "final" and attempt.get("rejection_reason") is None
+        and current and current == task["description"] == attempt["base_commit"] == attempt["candidate_commit"]
+        and isinstance(final, dict) and final.get("attempt_id") == attempt["attempt_id"]
+        and isinstance(receipt, dict) and receipt.get("passed") is True
+        and receipt.get("scope") == "final" and isinstance(final.get("receipt"), dict)
+    ):
+        return False
+    try:
+        # Plain dict equality treats True as 1, even in nested checks.
+        return contracts.digest(final["receipt"]) == contracts.digest(receipt)
+    except (TypeError, ValueError):
+        return False
+
+
 def run_oracle(
     *,
     worktree: Path,

@@ -1,6 +1,6 @@
 # npc CLI 契约 v1.2
 
-4.2.1 的持久目标和可选功能分册如下。
+4.2.2 的持久目标和可选功能分册如下。
 
 - [目标入口](../plugins/agent-spine/commands/spine-goal.md)说明创建、启动、接管和审批。
 - [版本接续](series.md)说明 `npc goal series` 与 `npc goal challenge` 如何查询和复测交付。

@@ -81,11 +81,15 @@ def _summary(goal, tasks, attempts, checkpoints, approvals, now):
     reviewed = {}
     for att in attempts:
         receipt = att.get("oracle_receipt")
-        if (not contract or att["status"] != "verified" or att.get("candidate_commit") != current
-                or not receipt or not receipt.get("passed")):
+        task = tasks.get(att["task_id"])
+        if (not contract or not task or task["status"] != "verified" or att["status"] != "verified"
+                or att.get("candidate_commit") != current or att.get("rejection_reason") is not None
+                or not isinstance(receipt, dict) or receipt.get("passed") is not True):
             continue
-        scope = receipt.get("scope")
-        ids = tasks[att["task_id"]]["scenario_ids"]
+        scope = "final" if task["kind"] == "final" else "stage"
+        if scope == "final" and not oracle.final_bound(goal, task, att, current):
+            continue
+        ids = task["scenario_ids"]
         try:
             oracle.validate_receipt(contract, receipt, scope=scope, candidate_commit=current, scenario_ids=ids)
         except (KeyError, TypeError, ValueError):
@@ -93,7 +97,7 @@ def _summary(goal, tasks, attempts, checkpoints, approvals, now):
         for check in receipt["checks"]:
             if check["passed"] and check["id"] not in proof:
                 proof[check["id"]] = {"attempt_id": att["attempt_id"], **check}
-        if scope == "final" and (goal["final"] or {}).get("attempt_id") == att["attempt_id"]:
+        if scope == "final":
             final = True
         if att.get("evidence_review") and not review:
             reviewed = _safe_attempt_projection(att, now)["review"]
