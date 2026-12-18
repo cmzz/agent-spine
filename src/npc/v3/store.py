@@ -343,6 +343,23 @@ class BudgetSnapshot:
         }
 
 
+def _bootstrap_schema(conn: sqlite3.Connection) -> None:
+    # Concurrent first opens can race on journal_mode=WAL even with busy_timeout.
+    # Only this frozen, idempotent DDL is replayable, never migrations or writes.
+    deadline = time.monotonic() + 5.0
+    delay = 0.01
+    while True:
+        try:
+            conn.executescript(_SCHEMA_SQL)
+            return
+        except sqlite3.OperationalError as exc:
+            remaining = deadline - time.monotonic()
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY or remaining <= 0:
+                raise
+            time.sleep(min(delay, remaining))
+            delay = min(0.2, delay * 2)
+
+
 class SpineStore:
     """Thread-safe, crash-safe SQLite WAL store for Spine 3.0."""
 
@@ -367,7 +384,7 @@ class SpineStore:
     def _init_db(self) -> None:
         conn = self._connect()
         try:
-            conn.executescript(_SCHEMA_SQL)
+            _bootstrap_schema(conn)
             # Idempotent forward migrations serialized under BEGIN IMMEDIATE to prevent multi-process races
             conn.execute("BEGIN IMMEDIATE;")
             try:

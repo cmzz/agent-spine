@@ -1,6 +1,7 @@
 """CLI access to a project's private skill register and independent trials."""
 
 import json
+import sys
 from pathlib import Path
 from .. import _io
 from . import learning, remember, router, learn_queue
@@ -17,6 +18,7 @@ def register(sub):
         "drain",
         "history",
         "show",
+        "compose",
         "trial",
         "enroll",
         "plan",
@@ -34,7 +36,13 @@ def register(sub):
             p.add_argument("--total", type=float, default=0)
             p.add_argument("--daily", type=float)
             p.add_argument("--per-skill", type=float)
-        if action in ("show", "trial", "stop"):
+        if action == "compose":
+            source = p.add_mutually_exclusive_group()
+            source.add_argument("--recovery-stdin", action="store_true",
+                                help="Read one private request/effect acknowledgment ledger from stdin")
+            source.add_argument("--facts", help="JSON object of aggregate integer observations")
+            p.add_argument("--expect-digest")
+        if action in ("show", "compose", "trial", "stop"):
             p.add_argument("--candidate", required=action != "stop")
         if action == "plan":
             p.add_argument("--goal-id", required=True)
@@ -83,6 +91,33 @@ def _run(args):
             daily=args.daily,
             per_skill=args.per_skill,
         )
+    if op == "compose":
+        from .evolution import compose
+
+        facts = None
+        payload = args.facts
+        if args.recovery_stdin:
+            if not args.expect_digest or sys.stdin.isatty():
+                raise ValueError("pinned_recovery_pipe_required")
+            payload = sys.stdin.read(4097)
+        if payload is not None:
+            if len(payload) > 4096:
+                raise ValueError("invalid_observations")
+
+            def unique(pairs):
+                if len(dict(pairs)) != len(pairs):
+                    raise ValueError("invalid_observations")
+                return dict(pairs)
+
+            try:
+                facts = json.loads(payload, object_pairs_hook=unique)
+            except (ValueError, RecursionError):
+                raise ValueError("invalid_observations") from None
+            if type(facts) is not dict:
+                raise ValueError("invalid_observations")
+        if args.recovery_stdin:
+            return compose(store, repo, args.candidate, recovery=facts, expect_digest=args.expect_digest)
+        return compose(store, repo, args.candidate, facts=facts, expect_digest=args.expect_digest)
     if op == "show":
         return learning.describe(store, repo, args.candidate)
     if op == "history":
