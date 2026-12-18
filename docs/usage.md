@@ -1,6 +1,6 @@
 # 原有工作流的三层配置
 
-4.2.1 的新安装和更新请先参阅[安装指南](../INSTALL.md)。持久目标的创建与接管见 [spine-goal](../plugins/agent-spine/commands/spine-goal.md)。下文介绍传统的逐项变更工作流。
+4.2.2 的新安装和更新请先参阅[安装指南](../INSTALL.md)。持久目标的创建与接管见 [spine-goal](../plugins/agent-spine/commands/spine-goal.md)。下文介绍传统的逐项变更工作流。
 
 `npc` 单独可用，但要发挥它作为**自主 harness 底座**的最大价值，需 **CLI + plugin + CLAUDE.md 三层一起配**。本文给出可直接照做的完整步骤。
 

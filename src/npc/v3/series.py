@@ -68,22 +68,14 @@ def _version(store, gid, previous):
     finals = {t["task_id"]: t for t in store.list_tasks(gid) if t["kind"] == "final"}
     results = []
     accepted = None
-    final = goal.get("final") or {}
     for att in reversed(store.list_attempts(gid)):
         task = finals.get(att["task_id"])
         if not task:
             continue
         obs = _observation(contract, task, att)
         results.append(obs)
-        if (
-            goal["phase"] == "verified"
-            and task["status"] == att["status"] == "verified"
-            and obs["status"] == "measured"
-            and not obs["failed"]
-            and obs["sha"] == current
-            and obs["attempt_id"] == final.get("attempt_id")
-            and final.get("receipt") == att["oracle_receipt"]
-        ):
+        if (obs["status"] == "measured" and not obs["failed"]
+                and oracle.final_bound(goal, task, att, current)):
             accepted = current
     return {
         "goal_id": gid,
