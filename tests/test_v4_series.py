@@ -257,3 +257,48 @@ def test_paused_parent_consumed_only_after_successful_confirm(cli, repo):
     tip = call(*confirm)["goal"]
     assert store.get_goal(cid)["phase"] == "aborted"
     assert call(*confirm, "--host", "claude")["goal"]["goal_id"] == tip["goal_id"]
+
+
+@pytest.mark.parametrize("damage", [
+    "missing", "wrong_type", "typed_copy", "attempt_id", "stale_base", "stale_task", "revoked",
+])
+def test_final_binding_required_across_views_and_continuation(cli, repo, damage):
+    from npc.v3.store import ConflictError
+
+    call, db = cli
+    first = root_version(cli, repo)
+    store = SpineStore(db)
+    gid = first["goal_id"]
+    final = first["final"]
+    aid = final["attempt_id"]
+    args = ("--goal-id", gid, "--host", "codex")
+    sha = store.series_parent(gid)["working_sha"]
+    assert call("digest", *args)["summary"]["delivery_sha"] == sha
+    assert call("series", *args)["delivery_sha"] == sha
+    with store._tx() as conn:
+        if damage == "stale_base":
+            conn.execute("UPDATE attempts SET base_commit=? WHERE attempt_id=?", ("a"*40, aid))
+        elif damage == "stale_task":
+            conn.execute("UPDATE tasks SET description=? WHERE goal_id=? AND kind='final'", ("b"*40, gid))
+        elif damage == "revoked":
+            conn.execute("UPDATE attempts SET rejection_reason='revoked' WHERE attempt_id=?", (aid,))
+        else:
+            if damage == "missing":
+                del final["receipt"]
+            elif damage == "typed_copy":
+                final["receipt"]["checks"][0]["passed"] = 1
+            elif damage == "attempt_id":
+                final["attempt_id"] = ["bad"]
+            else:
+                final = ["bad"]
+            conn.execute("UPDATE goals SET final_json=? WHERE goal_id=?", (json.dumps(final), gid))
+    before = store.get_goal(gid)
+    summary = call("digest", *args)["summary"]
+    assert summary["verification"] == "incomplete"
+    assert summary["next_action"] == "inspect_receipt"
+    assert summary["delivery_sha"] is None
+    assert all(item["attempt_id"] != aid for item in summary["proof"].values())
+    assert call("series", *args)["delivery_sha"] is None
+    with pytest.raises(ConflictError):
+        store.series_parent(gid)
+    assert store.get_goal(gid) == before
