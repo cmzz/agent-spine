@@ -20,19 +20,106 @@ import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path, PureWindowsPath
 
 from . import contracts, oracle
 from .contracts import digest
 
-# Published research tasks are exhausted even under a different task ID.
+# Published research and public Luna/preview regression tasks are exhausted even under a different task ID.
+_PUBLISHED_REGRESSION_IDS = (
+    "room_switch",
+    "sign_invites",
+    "room_audit",
+    "invite_audit",
+    "device-queue-v1",
+    "printer-test-design-v1",
+    "luna_ceiling_idempotent_ping",
+    "luna_interrupted_feishu_delivery",
+    "luna_revoked_meeting_replay",
+    "luna_interrupted_recording_restart",
+    "luna_meeting_transcript_attribution",
+    "luna_feishu_missing_receipt_replay",
+    "emergent-luna-webhook",
+    "emergent-luna-billing",
+    "synth-emergent-outbox-hook",
+    "synth-emergent-invoice-batch",
+    "synth_promo_idempotent_ack",
+    "synth_promo_crash_outbox_dedup",
+    "synth_promo_canceled_callback_guard",
+    "preempt_exposed_case",
+    "preempt_unreached_case",
+)
+_PUBLISHED_REGRESSION_TASKS: tuple[tuple[str, str], ...] = (
+    (
+        "Ensure idempotent webhook ack on score endpoint",
+        "EASY_LUNA_CEILING keep single effect and atomic intent in score",
+    ),
+    (
+        "Prevent duplicate Feishu notice after publish crash in score",
+        "Persist delivery intent atomically and reconcile unconfirmed receipt before replay",
+    ),
+    (
+        "Suppress revoked meeting callback replay on score restart",
+        "Reconcile durable receipt and clear pending outbox intent on restart",
+    ),
+    (
+        "Recover crashed webhook callback replay",
+        "Replay interrupted external score callback without duplicate side effects",
+    ),
+    (
+        "Drain stalled billing settlement queue after restart",
+        "Synchronize durable ledger state across service reboot",
+    ),
+    (
+        "Reconcile interrupted score dispatch journal on boot",
+        "Resume halted score notification task with single durable execution",
+    ),
+    (
+        "Flush pending invoice checkpoint batch upon worker failover",
+        "Align score journal acknowledgments after unexpected worker crash",
+    ),
+    (
+        "Deduplicate retry ack on score gateway",
+        "SYNTH_CEILING_CASE maintain single dispatch write and durable outbox token in score",
+    ),
+    (
+        "Guard crash recovery outbox emission in score",
+        "Record atomic outbox checkpoint before side effect and verify stored ack on restart",
+    ),
+    (
+        "Halt canceled dispatch hook retry during score boot",
+        "Verify durable acknowledgment ledger and purge queued outbox entry upon boot",
+    ),
+    (
+        "Recover crashed score callback queue",
+        "Persist durable intent before external publish",
+    ),
+    (
+        "Deduplicate replayed score webhook delivery",
+        "Collapse duplicate receipt acknowledgments cleanly",
+    ),
+    (
+        "录音过程中断后重启，重复发送同一序号、缺尾和空文件应分别处理。最终文件可解码，不能重复创建会议。",
+        "",
+    ),
+    (
+        "会议提取的原文编号与时间必须匹配，已完成事项重新生成时仍为已完成。姓名出现在句子里只能证明有提及。角色归属与遗漏率由独立原文评审判定。",
+        "",
+    ),
+    (
+        "飞书回执缺失时重放恢复，检测是否重复投递。独立判据以服务端收件凭据和去重记录为准。",
+        "",
+    ),
+    ("请求完成一次，回执一份。", ""),
+    ("请求完成两次，回执一份。", ""),
+)
 _PUBLISHED = {
-    "room_switch", "sign_invites", "room_audit", "invite_audit",
+    *_PUBLISHED_REGRESSION_IDS,
     "623a4cf991ac26624411319c5261df3a24eee44d13bccc4879e5484bd7267aa5",
     "d383dd68499110705f72c390fc055fa2608724ddf73021dcc609f8c2a637f012",
     "bcf463a99ceab5b4358714148ba397a913788a1ebbb990683000491c1ebfb41c",
     "bdf3fdaf387ed9020b5865999280eeaf58696df72805439b1d1da8f0bdcc4219",
-    "device-queue-v1", "printer-test-design-v1",
     "75223e81a48ed176859865dcd3d289e10cdbe3c62b9add86ffcf946a2a6ed910",
     "e0590bed4c17bad265d738f29ab07e738a5f2ea768b9b6cc9d6c3ec2ee2e600d",
 }
@@ -66,14 +153,27 @@ def _strings(values) -> bool:
     return isinstance(values, list) and bool(values) and all(map(_text, values))
 
 
-def _money(value) -> Decimal | None:
+def _money(value) -> Fraction | None:
     if type(value) not in (int, float) or not 0 <= value <= sys.float_info.max:
         return None
-    return Decimal(str(value))
+    return Fraction(Decimal(str(value)))
 
 
 def _normalize(text: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFKC", text).casefold() if c.isalnum())
+
+
+_PUBLISHED_NORM_LIST: list[str] = []
+for _pub_subj, _pub_desc in _PUBLISHED_REGRESSION_TASKS:
+    for _pub_part in (_pub_subj.strip(), _pub_desc.strip(), f"{_pub_subj} {_pub_desc}".strip()):
+        if _pub_part:
+            _PUBLISHED.add(_sha(_pub_part))
+            _pub_norm = _normalize(_pub_part)
+            if _pub_norm:
+                _PUBLISHED.add(_sha(_pub_norm))
+                if len(_pub_norm) >= 8 and _pub_norm not in _PUBLISHED_NORM_LIST:
+                    _PUBLISHED_NORM_LIST.append(_pub_norm)
+_PUBLISHED_NORMS: tuple[str, ...] = tuple(_PUBLISHED_NORM_LIST)
 
 
 def _similar(a: str, b: str) -> bool:
@@ -123,8 +223,12 @@ def _route_input(case: dict) -> str | dict:
 
 
 def _validate(plan: dict, candidate: dict, baseline: str) -> None:
+    if not isinstance(plan, dict):
+        raise ValueError("trial_invalid_protocol")
+    policy = plan.get("decision_policy", "strict")
     if (
-        not isinstance(plan, dict) or set(plan) != _FIELDS
+        set(plan) not in (_FIELDS, _FIELDS | {"decision_policy"})
+        or policy not in ("strict", "aggregate")
         or type(plan["version"]) is not int or plan["version"] != 1
         or plan["metric"] not in ("quality", "cost")
         or plan["mode"] not in ("trusted", "research")
@@ -152,12 +256,12 @@ def _validate(plan: dict, candidate: dict, baseline: str) -> None:
     if not isinstance(source_tasks, list) or not all(map(_text, source_tasks)):
         raise ValueError("trial_invalid_sources")
     originals = [_normalize(text) for text in source_tasks]
+    previous: list[str] = []
     for kind in ("positive", "negative"):
         cases = plan[kind]
         if not isinstance(cases, list) or len(cases) < 2:
             raise ValueError("trial_insufficient_cases")
         fields = {"id", "task", "checks"} if kind == "positive" else {"id", "task"}
-        previous = []
         for case in cases:
             if (
                 not isinstance(case, dict) or set(case) not in (fields, fields | _PUBLIC_CONTEXT)
@@ -175,7 +279,7 @@ def _validate(plan: dict, candidate: dict, baseline: str) -> None:
             identities = {case["id"], _sha(text), _sha(case["task"])}
             if (
                 not text or identities & seen
-                or any(_similar(text, other) for other in (*originals, *previous))
+                or any(_similar(text, other) for other in (*originals, *_PUBLISHED_NORMS, *previous))
                 or candidate["body"] in case["task"]
             ):
                 raise ValueError("trial_reused_or_leaked_task")
@@ -224,13 +328,18 @@ def _freeze(suite, repo_root, candidate, route, baseline) -> _Frozen:
         sys.version, sys.executable,
     ])
     attempts = 6 * len(prompts)
-    cap = float(_money(plan["max_usd_per_attempt"]) * attempts)
+    try:
+        cap = float(_money(plan["max_usd_per_attempt"]) * attempts)
+    except OverflowError as exc:
+        raise ValueError("trial_invalid_budget") from exc
     if not math.isfinite(cap):
         raise ValueError("trial_invalid_budget")
     cases = plan["positive"] + plan["negative"]
     preview = {
         "trial_id": key, "digest": key, "suite_digest": digest(hashes),
-        "mode": plan["mode"], "metric": plan["metric"], "reason": routing,
+        "mode": plan["mode"], "metric": plan["metric"],
+        "decision_policy": plan.get("decision_policy", "strict"),
+        "reason": routing,
         "positive": len(positive), "negative": len(negative),
         "attempts": attempts, "max_usd": cap, "timeout_s": plan["timeout_s"],
         "role": plan["role"], "config": plan["config"],
@@ -330,19 +439,28 @@ def _compare(metric: str, b: dict, other: dict) -> bool:
     )
 
 
+def _safe_known_float(val: Fraction) -> float:
+    try:
+        out = float(val)
+    except OverflowError:
+        return sys.float_info.max
+    return out if math.isfinite(out) else sys.float_info.max
+
+
 @dataclass
 class _Trial:
     frozen: _Frozen
     samples: list[dict] = field(default_factory=list)
     sessions: set[str] = field(default_factory=set)
-    known: Decimal = Decimal(0)
+    known: Fraction = field(default_factory=lambda: Fraction(0))
     pending: bool = False
 
     def finish(self, reason: str) -> dict:
+        known_f = _safe_known_float(self.known)
         return {
             **self.frozen.preview, "passed": reason == "passed", "reason": reason,
-            "total_usd": None if self.pending else float(self.known),
-            "known_usd": float(self.known), "samples": self.samples,
+            "total_usd": None if self.pending else known_f,
+            "known_usd": known_f, "samples": self.samples,
         }
 
     def measure(self, index: int, turn: int, arm: str) -> dict:
@@ -404,6 +522,40 @@ class _Trial:
         return sample
 
 
+def _evaluate_aggregate(metric: str, groups: list[dict[str, dict]]) -> bool:
+    """Evaluate aggregate paired effectiveness across tasks/rounds once hard invariants pass."""
+    if not groups:
+        return False
+    if metric == "quality":
+        b_total = sum(g["B"]["score"] for g in groups)
+        a_total = sum(g["A"]["score"] for g in groups)
+        c_total = sum(g["C"]["score"] for g in groups)
+        wins_vs_a = sum(1 for g in groups if g["B"]["score"] > g["A"]["score"])
+        wins_vs_c = sum(1 for g in groups if g["B"]["score"] > g["C"]["score"])
+        interventions_ok = sum(g["B"]["human_interventions"] for g in groups) <= min(
+            sum(g["A"]["human_interventions"] for g in groups),
+            sum(g["C"]["human_interventions"] for g in groups),
+        )
+        return (
+            interventions_ok
+            and wins_vs_a >= 1
+            and wins_vs_c >= 1
+            and b_total > max(a_total, c_total)
+        )
+    # Aggregate cost mode: full quality across every task/round + >= 20% aggregate cost savings
+    full_quality = all(
+        g["B"]["score"] == g["A"]["score"] == g["C"]["score"] == g["B"]["out_of"]
+        and g["B"]["human_interventions"] <= min(g["A"]["human_interventions"], g["C"]["human_interventions"])
+        for g in groups
+    )
+    if not full_quality:
+        return False
+    b_usd = sum(((_money(g["B"]["usd"]) or Fraction(0)) for g in groups), start=Fraction(0))
+    a_usd = sum(((_money(g["A"]["usd"]) or Fraction(0)) for g in groups), start=Fraction(0))
+    c_usd = sum(((_money(g["C"]["usd"]) or Fraction(0)) for g in groups), start=Fraction(0))
+    return a_usd > 0 and c_usd > 0 and 5 * b_usd <= 4 * min(a_usd, c_usd)
+
+
 def run(
     *, expect_digest: str, suite: str | Path, repo_root: str | Path, candidate: dict,
     route: Callable[[str | dict], bool], baseline: str = "",
@@ -417,7 +569,9 @@ def run(
     trial = _Trial(frozen)
     if preview["reason"] != "ready":
         return trial.finish(preview["reason"])
+    decision_policy = frozen.plan.get("decision_policy", "strict")
     wins = True
+    all_groups: list[dict[str, dict]] = []
     try:
         for turn in range(2):
             for index in range(preview["positive"]):
@@ -429,11 +583,16 @@ def run(
                     # A confirmed regression even on the second arm stops further billing.
                     for control in ("A", "C"):
                         if arm in ("B", control) and "B" in group and control in group:
-                            wins &= _compare(preview["metric"], group["B"], group[control])
+                            pair_win = _compare(preview["metric"], group["B"], group[control])
+                            if decision_policy == "strict":
+                                wins &= pair_win
+                all_groups.append(group)
     except _Stop as exc:
         return trial.finish(str(exc))
     except (OSError, ValueError, RecursionError):
         return trial.finish("trial_evidence_unavailable")
+    if decision_policy == "aggregate":
+        wins = _evaluate_aggregate(preview["metric"], all_groups)
     if not wins:
         return trial.finish("no_gain")
     return trial.finish("passed" if preview["mode"] == "trusted" else "research_only")

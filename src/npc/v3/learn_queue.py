@@ -188,6 +188,7 @@ def work(store, repo):
             reason = str(exc)
             if reason in (
                 "insufficient_learning_budget",
+                "learning_spend_exceeds_delivery_ratio_cap",
                 "learning_reconciliation_required",
                 "delivery_in_progress",
             ):

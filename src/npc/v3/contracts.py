@@ -604,6 +604,55 @@ def remove_snapshot(contract: dict, worktree: Path) -> None:
     root.rmdir()
 
 
+class SnapshotCleanupError(OSError):
+    """Raised when `.spine-spec` content verified intact, but post-check filesystem unlink/rmdir failed."""
+
+
+def verify_and_remove_exposed_snapshot(contract: dict, worktree: Path) -> None:
+    """Verify every exposed snapshot file remains intact (no deletion, edit, extra file, or symlink), then remove."""
+    files = _public_files(contract)
+    wt_root = Path(worktree).resolve()
+    raw_root = wt_root / SNAPSHOT_DIR
+    if raw_root.is_symlink() or not raw_root.exists() or not raw_root.is_dir():
+        raise ValueError("contract_snapshot_tampered:root_missing_or_symlink")
+    expected_dirs: set[str] = set()
+    for rel, expected_text in files.items():
+        cur = raw_root
+        parts = Path(rel).parts
+        for idx, part in enumerate(parts):
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"contract_snapshot_tampered:{rel}")
+            if idx + 1 < len(parts):
+                expected_dirs.add(Path(*parts[: idx + 1]).as_posix())
+        if not cur.is_file() or cur.read_bytes() != expected_text.encode("utf-8"):
+            raise ValueError(f"contract_snapshot_tampered:{rel}")
+    all_items = sorted(raw_root.rglob("*"), reverse=True)
+    for item in all_items:
+        rel = item.relative_to(raw_root).as_posix()
+        if item.is_symlink():
+            raise ValueError(f"contract_snapshot_tampered:{rel}")
+        if item.is_dir():
+            if rel not in expected_dirs:
+                raise ValueError(f"contract_snapshot_tampered:{rel}")
+        elif rel not in files:
+            raise ValueError(f"contract_snapshot_tampered:{rel}")
+    # Inventory and contents verified 100% intact; any subsequent unlink/rmdir error is an infrastructure cleanup fault.
+    for item in all_items:
+        rel = item.relative_to(raw_root).as_posix()
+        try:
+            if item.is_dir():
+                item.rmdir()
+            else:
+                item.unlink()
+        except OSError as exc:
+            raise SnapshotCleanupError(f"contract_snapshot_cleanup_failed:{rel}") from exc
+    try:
+        raw_root.rmdir()
+    except OSError as exc:
+        raise SnapshotCleanupError("contract_snapshot_cleanup_failed:root_not_empty") from exc
+
+
 def compile_contract(
     repo_root: str | Path,
     change: str,

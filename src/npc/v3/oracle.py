@@ -469,6 +469,7 @@ def run_oracle(
     scope: str = "stage",
     scenario_ids: list[str] | None = None,
     candidate_commit: str | None = None,
+    strict_checks: bool = False,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> OracleReceipt:
     """Run a protected verification command. Only its structured file is authoritative."""
@@ -606,6 +607,42 @@ def run_oracle(
                 _validate_result(payload, passed, checks, metric)
                 context["checks"] = checks
                 context["result_digest"] = contracts.digest([context["input_digest"], passed, metric, checks])
+            elif "checks" in data and data["checks"] is not None:
+                try:
+                    raw_checks = data["checks"]
+                    norm_checks: list[dict[str, Any]] = []
+                    seen_cids: set[str] = set()
+                    if isinstance(raw_checks, dict):
+                        for ck, cv in sorted(raw_checks.items()):
+                            if not isinstance(ck, str) or not ck.strip() or type(cv) is not bool:
+                                raise ValueError("oracle_invalid_check")
+                            cid_s = ck.strip()
+                            if cid_s in seen_cids:
+                                raise ValueError("oracle_duplicate_check")
+                            seen_cids.add(cid_s)
+                            norm_checks.append({"id": cid_s, "passed": cv})
+                    elif isinstance(raw_checks, list):
+                        for row in raw_checks:
+                            if (
+                                not isinstance(row, dict)
+                                or not isinstance(row.get("id"), str)
+                                or not row["id"].strip()
+                                or type(row.get("passed")) is not bool
+                            ):
+                                raise ValueError("oracle_invalid_check")
+                            cid_s = row["id"].strip()
+                            if cid_s in seen_cids:
+                                raise ValueError("oracle_duplicate_check")
+                            seen_cids.add(cid_s)
+                            norm_checks.append({"id": cid_s, "passed": row["passed"]})
+                    else:
+                        raise ValueError("oracle_invalid_check")
+                    if norm_checks and passed != all(c["passed"] for c in norm_checks):
+                        raise ValueError("oracle_inconsistent_verdict")
+                    context["checks"] = sorted(norm_checks, key=lambda c: str(c["id"]))
+                except ValueError:
+                    if strict_checks:
+                        raise
         except (UnicodeError, OSError, RecursionError):
             return reject(99, "oracle_unreadable_evidence")
         except ValueError as exc:

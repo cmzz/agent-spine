@@ -588,3 +588,28 @@ def test_decide_approval_add_rounds_and_retry_failed(tmp_path: Path) -> None:
         reservation_id=r2["reservation_id"],
     )
     assert store.get_budget_snapshot(g_bud["goal_id"]).total_committed_usd == pytest.approx(0.035)
+
+
+def test_bootstrap_replays_only_busy_ddl_with_a_bounded_wait(monkeypatch):
+    import sqlite3
+    from unittest.mock import Mock
+    from npc.v3 import store
+
+    clock = Mock()
+    clock.monotonic.side_effect = [100, 100.01, 100.1, 101, 106.1, 107, 107.1]
+    monkeypatch.setattr(store, "time", clock)
+    db = Mock()
+    busy = sqlite3.OperationalError("busy")
+    busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+    db.executescript.side_effect = [busy, busy, None]
+    store._bootstrap_schema(db)
+    assert db.executescript.call_count == 3
+    assert clock.sleep.call_count == 2
+    db.executescript.side_effect = busy
+    with pytest.raises(sqlite3.OperationalError, match="busy"):
+        store._bootstrap_schema(db)
+    db.executescript.side_effect = sqlite3.OperationalError("disk error")
+    with pytest.raises(sqlite3.OperationalError, match="disk error"):
+        store._bootstrap_schema(db)
+    assert db.executescript.call_count == 5
+    assert clock.sleep.call_count == 2
