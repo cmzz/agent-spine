@@ -1,6 +1,6 @@
 ## Why
 
-审计 B2/B12 的平台侧加固 + docs/research/2026-07-02-claude-code-platform-capabilities.md 第一节：SubagentStop hook 是「阻止 subagent 自声明完成」的核心平台机制，而 agent-spine plugin 目前没有任何 hooks（plugins/agent-spine/ 无 hooks/ 目录）。现状下 spine-coder 的最后消息（RESULT 行）不经任何校验直接回灌主 session：RESULT 行缺失/格式劣化、或谎报 `commit=<sha>`（sha 不存在）都要等到 `npc record` 甚至更晚才暴露（且按 B2 现状可能被静默吞掉）。在 subagent 出口就地设硬闸，符合不变量 2（结构化契约是唯一真相，且在最早的交接点强制）。
+审计 B2/B12 的平台侧加固 + 内部研究资料（未公开） 第一节：SubagentStop hook 是「阻止 subagent 自声明完成」的核心平台机制，而 agent-spine plugin 目前没有任何 hooks（plugins/agent-spine/ 无 hooks/ 目录）。现状下 spine-coder 的最后消息（RESULT 行）不经任何校验直接回灌主 session：RESULT 行缺失/格式劣化、或谎报 `commit=<sha>`（sha 不存在）都要等到 `npc record` 甚至更晚才暴露（且按 B2 现状可能被静默吞掉）。在 subagent 出口就地设硬闸，符合不变量 2（结构化契约是唯一真相，且在最早的交接点强制）。
 
 ## What Changes
 

@@ -202,7 +202,7 @@ Full text: [docs/principles.md](docs/principles.md).
 | Architecture & decisions | [docs/design.md](docs/design.md) · [docs/principles.md](docs/principles.md) |
 | Releases & roadmap | [docs/release-5.0.0.md](docs/release-5.0.0.md) · [docs/roadmap.md](docs/roadmap.md) |
 
-Most in-depth documentation is currently written in Chinese.
+Most in-depth documentation is currently written in Chinese; English translations are welcome.
 
 ## Development
 
@@ -216,11 +216,15 @@ Behaviour changes to Spine itself go through OpenSpec (`openspec/changes/`) and 
 
 ## Contributing
 
-Issues and pull requests are welcome. Please:
+Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). Please:
 
 - describe the behaviour change as an OpenSpec change or a clear scenario,
 - add or update tests under `tests/`,
 - keep the core invariants in [docs/principles.md](docs/principles.md) intact.
+
+## Acknowledgements
+
+Agent Spine started from [winewei/agent-spine](https://github.com/winewei/agent-spine) (the original `npc` CLI, v1.x) and has since evolved independently. Thanks to winewei for the original design and code.
 
 ## License
 

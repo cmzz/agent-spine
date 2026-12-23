@@ -214,11 +214,15 @@ Spine 自身的行为变更走 OpenSpec（`openspec/changes/`），并且必须�
 
 ## 参与贡献
 
-欢迎提交 Issue 和 Pull Request。请：
+欢迎提交 Issue 和 Pull Request，详见 [CONTRIBUTING.md](CONTRIBUTING.md)。请：
 
 - 把行为变更写成 OpenSpec 变更或清晰的场景；
 - 在 `tests/` 下补充或更新测试；
 - 不要破坏 [docs/principles.md](docs/principles.md) 中的核心不变量。
+
+## 致谢
+
+Agent Spine 起源于 [winewei/agent-spine](https://github.com/winewei/agent-spine)（最初的 `npc` CLI 1.x），此后独立演进。感谢 winewei 的最初设计与代码。
 
 ## 许可证
 

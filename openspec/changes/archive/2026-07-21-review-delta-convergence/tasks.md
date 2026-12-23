@@ -1,6 +1,6 @@
 ## 0. 落点清单（确定性枚举）
 
-以下命令在仓库根（`/Users/ethan/.spine/worktrees/-Users-ethan-Workspace-agent-spine/2026-07-20-1419-00171690`）执行，枚举本 change 需要改动/新增测试覆盖的全部调用点：
+以下命令在仓库根（`<worktree-root>`）执行，枚举本 change 需要改动/新增测试覆盖的全部调用点：
 
 ```
 $ rg -n "parse_review\(" --type py

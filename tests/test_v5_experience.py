@@ -382,11 +382,11 @@ def test_experience_extracts_only_verified_repairs_and_shares_unified_budget_led
     assert str(repo) not in item["body"]
 
     cleaned = extract.sanitize_claim_text(
-        "Failed with sk-proj-1234567890abcdef token for alice@example.com at /Users/ethan/secret/key.pem"
+        "Failed with sk-proj-1234567890abcdef token for alice@example.com at /Users/alice/secret/key.pem"
     )
     assert "sk-proj" not in cleaned
     assert "alice@example.com" not in cleaned
-    assert "/Users/ethan" not in cleaned
+    assert "/Users/alice" not in cleaned
 
     with pytest.raises(ValueError, match="missing_project_anchor"):
         extract.validate_experience_payload(

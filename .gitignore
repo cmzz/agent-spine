@@ -16,3 +16,8 @@ uv.lock.tmp
 .idea/
 *.swp
 .DS_Store
+
+# local agent settings
+.claude/settings.json
+.claude/settings.local.json
+.code-review-graph/

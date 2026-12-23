@@ -2,7 +2,7 @@
 
 ## Why
 
-当前编排是严格单编排者串行：`spine-run.md` Step 3 逐 SEQ 同步走 implement→review-fix→archive，主 session 全程同步等待。三个实测瓶颈：① review（codex 30-60s/轮）阻塞编排；② 文件不重叠、无依赖的 change 本可并行却只能排队；③ N 个 change 的总时长 ≈ Σ(每个 change 全流程)，run 越大越不可接受。2026-07 的多 agent 调研结论（docs/research/2026-07-02-anthropic-harness-best-practices.md）：并行只对可分解任务有效、协调成本随 agent 数线性涨——因此不做长活 agent team / 消息总线，只做**DAG 分层并行 + merge queue**：这是 worktree-per-run 隔离（已 merge）的自然升级，隔离基础设施已就位，缺的只是调度层与合并策略。
+当前编排是严格单编排者串行：`spine-run.md` Step 3 逐 SEQ 同步走 implement→review-fix→archive，主 session 全程同步等待。三个实测瓶颈：① review（codex 30-60s/轮）阻塞编排；② 文件不重叠、无依赖的 change 本可并行却只能排队；③ N 个 change 的总时长 ≈ Σ(每个 change 全流程)，run 越大越不可接受。2026-07 的多 agent 调研结论（内部研究资料（未公开））：并行只对可分解任务有效、协调成本随 agent 数线性涨——因此不做长活 agent team / 消息总线，只做**DAG 分层并行 + merge queue**：这是 worktree-per-run 隔离（已 merge）的自然升级，隔离基础设施已就位，缺的只是调度层与合并策略。
 
 **收益边界（如实声明）**：对 harness 自举类 change 语料（如当前 13 个加固提案），热点文件（spine-run.md 被 7 个 change 触碰、pipeline.py 4 个、state.py 3 个）使实际并行度趋近于零——本 change 在此类语料上的直接收益是**零成本退化为串行且行为不变**；并行收益要在文件天然分散的业务仓库 change 上兑现。因此 telemetry 的热点诊断（serialization_reason）是本 change 的一等产物，不是附属品。
 

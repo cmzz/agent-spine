@@ -20,7 +20,7 @@
 ## Non-Goals
 
 - **不判断删测是否合理**：npc 只校验申报三要素是否存在，不做语义裁决（是否合理留给 review）。
-- **不引入受保护路径清单 / 治理 ack / 信任根等自治理线机制**：该线已证伪放弃，见 `docs/research/2026-08-04-spine-self-governance-negative-result.md`。
+- **不引入受保护路径清单 / 治理 ack / 信任根等自治理线机制**：该线已证伪放弃，见 内部研究资料（未公开）。
 - **不调整** `max_rounds` / `verify-tests-rerun` 笼子 / telemetry cages 观测偏差。
 - **不改动** `coder-no-stub-guardrails` 既有两条 prompt 层 Requirement（本 change 是在其上新增确定性层，不替换、不裁剪）。
 - **不识别断言语义放宽**（`==`→`in` 等）或期望值改写——语法层无确定性判据或误报率过高，MUST NOT 纳入硬门（D-1 裁决）。

@@ -4,7 +4,7 @@
 
 worktree-per-run（已 merge）给了每次 run 独立分支 `spine/<run_ts>` + 专属 worktree + ff-only 合回。但 run 内部仍是单编排者串行状态机：`spine-run.md` Step 3 对 plan_order 逐 SEQ 同步走完 implement→review-fix→archive 才进下一个。state.py 的游标模型（seq 线性推进）、resume.py 的断点检测、telemetry 的 phase 事件都假定串行。
 
-2026-07 调研（docs/research/ 三份报告 + agent-team 方向调研）确立的边界：
+2026-07 调研（内部研究资料（未公开） 三份报告 + agent-team 方向调研）确立的边界：
 
 - 并行只对**可分解**任务有效；编码类任务并行收益低于 research 类，除非文件不重叠。
 - 3-5 并发是性价比拐点；token 成本随 agent 数线性涨。

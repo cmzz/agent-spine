@@ -1,6 +1,6 @@
 ## 0. 落点清单（确定性枚举）
 
-以下命令在仓库根（`/Users/ethan/.spine/worktrees/-Users-ethan-Workspace-agent-spine/2026-08-05-1122-2483a70`）执行。
+以下命令在仓库根（`<worktree-root>`）执行。
 
 ```
 $ rg -n "RESULT_REQUIRED_KEYS" --type py | wc -l
