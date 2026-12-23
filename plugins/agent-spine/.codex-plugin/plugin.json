@@ -1,6 +1,6 @@
 {
   "name": "agent-spine",
-  "version": "4.2.2",
+  "version": "5.0.0",
   "description": "Shared OpenSpec goals, independent verification, and existing run, spec and analysis workflows.",
   "author": {
     "name": "alpha"

@@ -1,6 +1,6 @@
 # agent-spine plugin
 
-## 4.2.2 正式版
+## 5.0.0 正式版
 
 [项目学习](../../docs/learning.md)默认关闭。独立试验通过的建议仅对所属项目、角色和执行配置有效。初次规划按 [spine-goal](commands/spine-goal.md) 读取可用建议。[协作试验](../../docs/collaboration.md)只读，当前支持本地受控探针。常规目标保持原有单写者和终验方式。
 

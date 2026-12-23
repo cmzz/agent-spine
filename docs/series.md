@@ -86,4 +86,4 @@ npc goal series --host "$HOST" --goal-id "$GOAL"
 - 结果一致时只追加一条复测记录。多轮结果保留 `rounds`，顶层 `base`、`candidate` 仍显示第一轮。证据内容可以变化。
 - 同一场景任一侧判定不一致时退出码为 1，`comparable=false`。`unstable.base` 与 `unstable.candidate` 指出不稳定的场景。排查环境和判据后再测，不将抖动标为修复或回归。后续轮次执行异常也不会留下部分结论。
 
-[项目路线图](roadmap.md) · [4.2.2 发布说明](release-4.2.2.md)
+[项目路线图](roadmap.md) · [5.0.0 发布说明](release-5.0.0.md)
