@@ -1,454 +1,227 @@
+<div align="center">
+
 # Agent Spine
 
-用 OpenSpec 定义要交付的行为，用 Git 隔离执行过程，用独立验收决定哪次提交可以交付。宿主负责提出目标和授权，执行端选择实现路径。命令行工具 `npc` 保存任务、预算和证据，支持在聊天结束或进程重启后继续同一个目标。
+**Durable, independently verified delivery for AI coding agents.**
 
-**5.0.0** · [安装与升级](INSTALL.md) · [发布说明](docs/release-5.0.0.md) · [项目路线](docs/roadmap.md) · [CLI 契约](docs/cli.md)
+Give Claude Code, Codex, OpenCode or any coding agent a goal that survives closed chats, crashed processes and host switches — and only call it done when an independent verifier says so.
 
-## 从哪里开始
+[![Version](https://img.shields.io/badge/version-5.0.0-blue)](docs/release-5.0.0.md)
+[![Python](https://img.shields.io/badge/python-3.11%2B-3776AB)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Spec-driven](https://img.shields.io/badge/spec-OpenSpec-8A2BE2)](openspec/)
 
-| 目标 | 入口 |
-| --- | --- |
-| 在仓库内逐项实现、复审、修复和归档变更 | [spine-run](plugins/agent-spine/commands/spine-run.md) |
-| 将需求变成可审查的 OpenSpec 规格 | [spine-spec](plugins/agent-spine/commands/spine-spec.md) |
-| 登记一个可恢复、可交接的持久目标 | [spine-goal](plugins/agent-spine/commands/spine-goal.md) |
-| 在已验收版本上继续迭代、对旧交付补测 | [版本接续和复测](docs/series.md) |
-| 评估工作方法是否值得带到下一个任务 | [项目学习](docs/learning.md) · [独立对照](docs/skill-trial.md) |
-| 检查多个调查员之间怎样传递证据 | [本地只读协作](docs/collaboration.md) |
-| 分析多次运行的指标 | [spine-analyze](plugins/agent-spine/commands/spine-analyze.md) |
+[Quickstart](#quickstart) · [How it works](#how-it-works) · [Executors](#bring-your-own-agent) · [Docs](#documentation) · [Roadmap](docs/roadmap.md) · [中文](README.zh-CN.md)
 
-## 安装
+</div>
 
-在有 Python 3.11+、Git 和 uv 的环境中执行。Python 包名和命令名均为 `npc`。
+---
+
+## Why Agent Spine
+
+Coding agents are good at writing code. They are not good at owning a delivery:
+
+| Problem | What usually happens | What Spine does |
+| --- | --- | --- |
+| **Self-grading** | The agent that wrote the code also declares it "done". | Generation and verification are always separate. A goal is delivered only when an **independent oracle** passes on a clean checkout of the candidate commit. |
+| **Lost state** | Close the chat, restart the process, or switch from Claude Code to Codex — the task is gone. | Goals, plans, attempts and evidence live in a local SQLite store. A daemon resumes the **same goal** after restarts and across hosts. |
+| **Scope creep** | The agent edits tests, configs or files it was never meant to touch. | Each attempt runs in an isolated Git worktree with an explicit **write scope** and **protected paths**. Tampering fails the attempt. |
+| **Runaway spend** | Long autonomous loops burn budget with no hard stop. | A dollar **ledger** reserves before dispatch and settles after. Hard caps per attempt, per day and per goal; unknown cost is never treated as free. |
+| **No continuity** | The next change silently breaks what was delivered last week. | **Version series** carry commitments forward and re-verify every still-valid requirement on each new version. |
+
+Agent Spine is **not another coding agent**. It is the harness around them: it holds the goal, the budget and the evidence, and lets whichever agent you prefer do the implementation.
+
+## Highlights
+
+- **Durable goals** — one OpenSpec change, one goal, one auditable trail. Resume after closed sessions, crashes and machine restarts.
+- **Generation ⊥ verification** — the worker never approves itself. Optional model review must come from a different vendor than the worker.
+- **Spec-driven** — required behaviour is defined as [OpenSpec](https://github.com/Fission-AI/OpenSpec) scenarios; the oracle reports per-scenario evidence.
+- **Isolated execution** — Git worktrees, write scopes, protected paths and a clean-checkout oracle.
+- **Hard budgets** — reserve → dispatch → settle accounting with provable cost floors parsed from each agent's own usage stream.
+- **Bring your own agent** — 20 built-in executor profiles: Claude Code, Codex, OpenCode, Antigravity, Qwen Code, Kimi Code, T3 Code, Aider, OpenAI-compatible HTTP and more.
+- **Host-agnostic** — drive the same goal from Claude Code, Codex, Antigravity or Kimi Code plugins, or from the plain CLI.
+- **Version series & challenge** — continue the next change from a verified version; re-test old deliveries against new hold-out cases without rewriting their original sign-off.
+- **Remember + Improve** *(5.0, opt-in)* — every finished task leaves structured memory; methods proven to help future tasks in A/B/C controlled trials can be promoted into project-private skills.
+
+## Quickstart
+
+Requires Python 3.11+, Git and [uv](https://docs.astral.sh/uv/). The package and command are both called `npc`.
 
 ```bash
 git clone https://github.com/cmzz/agent-spine.git
 cd agent-spine
 uv tool install --from . npc
-npc --version
-npc doctor
+npc --version      # npc 5.0.0
+npc doctor         # checks git, openspec, codex, claude, ...
 ```
 
-[安装指南](INSTALL.md)包含宿主插件、升级、兼容性和回退步骤。只使用 CLI 时无需安装插件。准备切换版本的项目应先停止旧进程并备份目标库。
-
-## 持久目标与普通工作流
-
-在目标仓库中先运行 `npc router list` 和 `npc goal create --help`。按照[目标配置指南](plugins/agent-spine/README.md)选择变更、允许修改的路径、独立验收程序和预算。用 `--preview` 检查实际承诺，再提交相同参数及确认摘要。启动后使用同一项目和目标库检查进展。
+Then, inside the repository you want to work on:
 
 ```bash
-npc goal show --host "$HOST" --goal-id "$GOAL_ID"
-npc goal digest --host "$HOST" --goal-id "$GOAL_ID" --format markdown
-npc goal series --host "$HOST" --goal-id "$GOAL_ID"
+# 1. See which executors are available and configured
+npc router list
+
+# 2. Preview a durable goal bound to an OpenSpec change
+npc goal create --host cli --change add-export --request-id export-1 \
+  --title "CSV export" --objective "Users can export reports as CSV" \
+  --write-scope src/export --verifier-cmd "python3 judge.py" --protected-path judge.py \
+  --generator codex --verifier deepseek \
+  --total-budget-usd 10 --daily-budget-usd 2 --preview
+
+# 3. Confirm with the digest returned by the preview
+npc goal create ... --expect-digest "$DIGEST"
+
+# 4. Plan, start, and hand the goal to the daemon
+npc goal add-task --host cli --goal-id "$GOAL_ID" --task-key export --subject "Implement CSV export" --description "..."
+npc goal start    --host cli --goal-id "$GOAL_ID" --plan-digest "$PLAN_DIGEST" --start-key "$START_KEY"
+npc daemon run --goal-id "$GOAL_ID"
+
+# 5. Check progress at any time, from any host
+npc goal digest --host cli --goal-id "$GOAL_ID" --format markdown
+npc goal dashboard           # local Mission Control view
 ```
 
-`HOST` 为宿主标识，`GOAL_ID` 为创建时返回的目标编号。持久目标需要运行 `npc daemon` 的进程。重启后从同一目标库恢复，未结算费用和状态不明的调用需要核对。首次确认版本接续会升级整个目标库，详见[迁移与回退](docs/series.md)。
+Preview and confirm are deliberate: the digest pins exactly what you authorised — base commit, scenarios, scope, oracle, executors and budget. If anything changes, the confirm step refuses.
 
-项目学习默认关闭。启用后的默认试验额度为零。版本之间始终独立验收。本地协作命令只执行受控探针，不调用付费托管团队，也不能代替项目签收。
+> **Prefer to stay inside your agent?** Install the plugin below and run `/spine-goal` (Claude Code) or `$agent-spine:spine-goal` (Codex). The plugin collects inputs and shows evidence; the daemon does the work.
 
-下文保留原有 `spine-run` 工作流的命令和文件布局。它使用独立运行目录。持久目标的状态通过上面的 `goal` 命令查询。
+## Use it from your agent
 
-### 系统依赖
+| Host | Install | Entry point |
+| --- | --- | --- |
+| **Claude Code** | `claude plugin marketplace add "$(pwd)"` then `claude plugin install agent-spine@agent-spine --scope user` | `/spine-goal`, `/spine-run`, `/spine-spec` |
+| **Codex** | `codex plugin marketplace add "$(pwd)"` then `codex plugin add agent-spine@agent-spine` | `$agent-spine:spine-goal` |
+| **Antigravity** | `python3 scripts/build_goal_plugin.py --out "$DIR" && agy plugin install "$DIR"` | `spine-goal` skill |
+| **Kimi Code** | `/plugins` → select `plugins/agent-spine` | `spine-goal` |
 
-- Python ≥ 3.11
-- `git`（必需）
-- `jq`（推荐；`npc state get` 输出 JSON 时下游 shell 经常需要 jq 取字段）
-- `codex` / `claude` CLI（按生成来源选择 review；Codex 生成必须由 Claude review）
-- `openspec` CLI（生成、验证和归档 OpenSpec 变更时使用）
-- `portable-timeout`（自动安装到 `~/.local/bin/`，跨平台 timeout wrapper；首次 `npc init` 时自举）
+All hosts share the same CLI and the same goal store, so you can start a goal in Claude Code and inspect or approve it from Codex. See [INSTALL.md](INSTALL.md) for upgrades and rollback.
 
----
+## How it works
 
-## 核心概念
-
-### 运行时上下文：`run.json` + `active.json`
-
-`npc init` 落盘两份文件，后续所有子命令据此**自包含 resolve** 当前 run 的全部派生路径：
-
-```
-~/task_log/<PROJ_KEY>/
-├── active.json                       # 指向当前 active run_ts
-└── 2026-05-22-1545/
-    └── run.json                      # 该 run 的全部 deterministic 元数据
-```
-
-子命令的 resolve 优先级：
-
-1. 显式参数 `--run-ts` / `--task-log-dir` / `--state-json`
-2. `cwd → git toplevel → task_log_dir → active.json → run.json`
-3. `NPC_*` 环境变量（显式覆盖，仍可用）
-
-初始化与首次建 plan 只需两行，无需把环境变量注入当前 shell：
-
-```bash
-npc init --auto
-npc state init-run --plan-order '["a","b","c"]'
+```mermaid
+flowchart LR
+    H["Host<br/>Claude Code · Codex · Antigravity · Kimi · CLI"] -->|"goal create / approve"| S[("Goal store<br/>SQLite")]
+    S --> D["npc daemon<br/>single scheduler"]
+    D -->|"reserve budget"| L[("Ledger")]
+    D -->|"dispatch in isolated worktree"| W["Worker<br/>codex · claude · opencode · ..."]
+    W -->|"candidate commit"| O["Independent oracle<br/>clean checkout · per-scenario evidence"]
+    O -->|"pass / fail"| D
+    W -->|"usage stream"| L
+    D -->|"verified version + receipt"| S
+    S -->|"digest / series / dashboard"| H
 ```
 
-### 命令层级
+1. **Commit** — the host previews a goal (OpenSpec change, scope, oracle, executors, budget) and confirms it with a digest.
+2. **Plan** — tasks are added with stable keys and atomically started.
+3. **Dispatch** — the daemon reserves budget and runs the worker in an isolated worktree under the write scope.
+4. **Verify** — the oracle runs on a clean checkout of the candidate commit and returns per-scenario evidence. Protected-path tampering, scope violations and stale results are rejected.
+5. **Settle** — actual cost is parsed from the agent's own usage stream and settled against the reservation. If cost cannot be proven, it stays at the reservation.
+6. **Deliver** — only a verified commit with a matching receipt becomes the delivered version. Spine hands back evidence; it does not push, merge or archive on its own.
 
-```
-低层（细粒度）           高层（pipeline）              典型用途
-─────────────────────────────────────────────────────────────
-npc phase enter/exit  ┐
-npc state set-progress├─→  npc implement record       sub-agent 跑完后一行装订
-npc state add-change  ┘    npc fix record
+## Bring your own agent
 
-npc focus render      ┐
-codex exec (外部)      │
-npc review parse      ├─→  npc review run --seq N --round M
-npc review update-trend│                                完整一轮 codex review
-npc review check-stale ┘
-npc fixer findings
+`npc router list` shows what is configured in your project. Built-in profiles:
 
-npc archive precheck   ┐
-openspec validate (外部)├─→ npc archive run --seq N
-openspec archive (外部) │                                archive 全流程
-git add+commit         ┘
-```
+| Kind | Profiles |
+| --- | --- |
+| Coding-agent CLIs | `claude` (`cc`), `codex`, `opencode`, `agy` (Antigravity), `qwen-code`, `kimi-code`, `qoder`, `aider`, `dsh` |
+| Managed / desktop | `t3code` (T3 Code threads), `zcode` (explicit desktop hand-off) |
+| Direct model APIs | `deepseek`, `deepseek-r1`, `qwen`, `kimi`, `glm`, `minimax`, `mimo`, `gpt` (any OpenAI-compatible endpoint) |
+| Local | `ollama` |
 
-LLM 仅需调用高层命令，看一行 JSON 输出做决策；低层命令保留供调试与定制场景。
-
----
-
-## 命令速查
-
-### 初始化与续跑
-
-| 命令 | 职责 |
-|---|---|
-| `npc init [--auto] [--fresh]` | 探测 git/session，计算路径，落 `run.json` + `active.json`，自举 schema 与 portable-timeout |
-| `npc resume detect` | 续跑断点判定（next_seq / next_phase / current_round） |
-| `npc auto-decide --trigger T [opts]` | `--auto` 模式决策器：输入触发点，基于 progress 输出 action（continue-retry / skip / force-archive / abort），主 session 只负责执行 |
-
-### State 读写
-
-| 命令 | 职责 |
-|---|---|
-| `npc state init-run --plan-order JSON` | 首次创建 STATE_JSON / STATE_MD / run.events.jsonl |
-| `npc state get <jq-path>` | 按 jq 路径取 STATE_JSON 字段 |
-| `npc state add-change <seq> <change_id>` | 向 progress 追加 change 条目 |
-| `npc state set-progress <seq> [opts]` | 更新 progress 字段（一般由 pipeline 命令代调） |
-| `npc state finalize` | 收尾：判定顶层 status |
-| `npc state repair <seq>` | state 自愈：git HEAD 与 task_log 漂移时，把对应 progress 重置为 pending、openspec archive 退回 active |
-
-### Phase 计时与事件（细粒度）
-
-| 命令 | 职责 |
-|---|---|
-| `npc phase enter <seq> <phase>` | 落事件 + 计时起点 |
-| `npc phase exit <seq> <phase> --status done\|failed [--extra JSON]` | 计算 duration_ms + 落事件 |
-
-### Review（低层）
-
-| 命令 | 职责 |
-|---|---|
-| `npc review parse <review.json>` | 派生 verdict / blocking / advisory / categories |
-| `npc review update-trend <seq> --metrics JSON` | 维护 blocking_trend + rounds_since_strict_decrease |
-| `npc review check-stale <seq>` | 判定 stale（连续 ≥ 3 轮 blocking 未严格下降） |
-
-### Pipeline（高层 — 推荐 LLM 用这层）
-
-| 命令 | 职责 |
-|---|---|
-| `npc review run --seq N --round M` | focus → codex exec（重试 1 次） → parse → update-trend → phase exit；输出 verdict/blocking/stale/review_json |
-| `npc archive run --seq N` | archive precheck → openspec validate --strict → openspec archive --yes → git commit → 状态装订 |
-| `npc implement record --seq N --result "<RESULT 行>"` | 校验 commit + summary，phase exit + state set-progress 一条龙 |
-| `npc fix record --seq N --round M --result "<RESULT 行>"` | 同上，针对 fix 阶段 |
-
-### 模板与抽取（一般由 pipeline 内部调用）
-
-| 命令 | 职责 |
-|---|---|
-| `npc focus render --round N --change-id ID --output PATH` | 渲染 codex review focus 文本 |
-| `npc fixer findings --review PATH --output-fragment PATH` | 抽 in_scope blocking findings 为 Fixer prompt 片段 |
-
-### Sub-agent Prompt（把模板从 skill 下沉到 CLI）
-
-| 命令 | 职责 |
-|---|---|
-| `npc agent prompt render --phase {implement\|fix} --change-id ID [--round N]` | 渲染完整 Implementer / Fixer prompt 到 `$BASE/...prompt.md`（主 session 不接触模板内容） |
-| `npc agent spawn-prompt --phase ... --change-id ID [--round N] [--extension PATH\|--extension-inline TEXT]` | 生成给 Claude `Agent` 工具 `prompt` 字段用的薄引导语（~150 tokens） |
-
-典型流程：
-
-```bash
-# 1. npc 渲染完整 prompt 到 disk（~2500 bytes 完全不流过主 session）
-npc agent prompt render --phase implement --change-id add-foo
-
-# 2. 取薄引导语；主 session 用它作为 Agent.prompt 字段
-SPAWN=$(npc agent spawn-prompt --phase implement --change-id add-foo)
-PROMPT_TEXT=$(echo "$SPAWN" | jq -r '.prompt')
-# 主 session：Agent(subagent_type="spine-coder", prompt="$PROMPT_TEXT")
-```
-
-Fix 阶段额外做的事：自动从 `$BASE/round-(N-1).review.json` 抽 blocking findings、从 state 取 `categories_seen` / `blocking_trend` / `implement_commit`，全部注入到模板，调用方无需先跑 `npc fixer findings`。
-
-### 收尾
-
-| 命令 | 职责 |
-|---|---|
-| `npc archive precheck <seq>` | archive 前 commit chain 一致性校验（低层；archive run 内部调用） |
-| `npc summary render` | 写 `<run_dir>/run-summary.md` |
-| `npc index append` | 追加 `<task_log_dir>/index.jsonl` |
-
-### Telemetry（跨 run 指标，1.2+）
-
-| 命令 | 职责 |
-|---|---|
-| `npc telemetry tail [--kind K] [--last N]` | 看 `~/task_log/_telemetry/events.ndjson` 最近 N 条原始指标事件 |
-| `npc telemetry agg [--by phase\|change\|week] [--since 7d]` | 按维度聚合并落盘到 `_telemetry/aggregates/by-*.json` |
-| `npc telemetry hotspots [--top 5]` | 按 (failure_rate × p50_duration × retries) 排序，给出最值得优化的 phase |
-| `npc telemetry estimate-tokens <file>` | 单文件 token 估算（bytes/4） |
-| `npc telemetry emit --kind K [...]` | 手动追加 record（排错；正常由 pipeline/events/agent 自动 emit） |
-
-埋点已嵌入 `events.phase_exit` / `events.phase_rotate` / `pipeline._do_phase_exit` / `pipeline.run_review_round` / `pipeline.run_archive` / `agent.spawn_prompt`，全部 best-effort——失败 swallow，主流程零影响。主 session 永远只读 `aggregates/*.json` 与 `hotspots` 输出，不读 events.ndjson 原文。
-
-### SDD 门、运维与对外动作（1.4+）
-
-| 命令 | 职责 |
-|---|---|
-| `npc status` | 当前 run 进度一览（只读） |
-| `npc verify` | 质量门 + 路由不变量校验（不放具体项目业务校验） |
-| `npc doctor` | 环境前置体检（git / openspec / codex / claude / mimo.env / …） |
-| `npc plan` | 阶段前置门 + change 脚手架 |
-| `npc spec` | spec 一致性分析 + spec 生成/评审流水线（`/spine-spec` 的底座） |
-| `npc spec-report` | 单 change archived 后派生「工作 agent 表现」收尾回执（md + json + telemetry） |
-| `npc git` | SDD git 卫生（分支 / 脏树 / commit） |
-| `npc deliver` | push 当前分支到远程（对外动作） |
-| `npc pr` | PR 操作（对外动作） |
-| `npc cost` | 按后端拆 token 成本（Claude vs MiMo …） |
-| `npc clean` | 清理陈旧 / 已中止 run 目录（默认 dry-run） |
-
-完整契约（参数、stdout JSON schema、exit code）见 [docs/cli.md](docs/cli.md)。
-
----
-
-## Review 引擎配置
-
-`npc review run` 默认用 `codex`，也可切到 `claude`（即 `claude -p` 非交互模式）。引擎与可执行文件经 TOML 配置文件指定，按优先级查找（命中第一个存在的即停）：
-
-1. `--config <path>`（CLI 显式传入）
-2. `<repo_root>/.npc/config.toml`（项目级；可入 git）
-3. `~/.config/npc/config.toml`（用户全局）
-4. `~/task_log/config.toml`（兼容 task_log 布局）
-
-完整 schema：
+Profiles are configured per project in `.npc/v3-router.toml` (falling back to `~/.config/npc/v3-router.toml`):
 
 ```toml
-[review]
-engine = "codex"           # codex（默认）| claude
+[goal]
+generator = "codex"
+verifier  = "deepseek"
+daily_budget_usd = 2
+total_budget_usd = 10
 
-[review.codex]
-bin = "codex"              # 可省略；默认 PATH 查找
-
-[review.claude]
-bin = "claude"             # 可省略；默认 PATH 查找
-model = "<review-model>"  # 可省略；省略则用 claude 默认 model
-extra_args = ["--permission-mode", "default"]   # 可省略
+[changes.export]
+oracle_cmd     = "python3 judge.py"
+protected_path = ["judge.py"]
+write_scope    = ["src/export"]
 ```
 
-### 用自定义 claude 包装（路由到 qwen / deepseek 等后端）
+New CLI agents that speak a supported stream protocol can be added with `adapter = "cli"`, `cli_bin`, `protocol` and pricing — no code changes. Credentials are referenced by environment-variable name only.
 
-常见做法是用 shell alias 把 `claude` 指到不同后端，例如 `~/.zshrc` 里：
+## Two ways to work
 
-```zsh
-alias claude-qwen='claude --settings ~/.claude/qwen-settings.json'
-```
+| | **Durable goals** (`npc goal`, `/spine-goal`) | **Classic run** (`/spine-run`) |
+| --- | --- | --- |
+| Best for | Long-running deliveries that must survive restarts and host switches | Interactive, in-session implementation of a list of OpenSpec changes |
+| Scheduler | `npc daemon` | Your host session |
+| Verification | Independent oracle on clean checkout | Independent cross-model review (`npc review run`), archive gate on `blocking == 0` |
+| State | SQLite goal store | `~/task_log/<project>/` run directory |
 
-**alias 不能直接填进 `bin`**——npc 用 `subprocess` 起子进程，不经过 shell，看不到 `.zshrc` 里的 alias。正确做法是把 alias 拆成 `bin` + `extra_args`：
+Both share the same principle: the worker never signs off its own work.
 
-```toml
-[review]
-engine = "claude"
+## Self-improvement, honestly
 
-[review.claude]
-bin = "claude"
-extra_args = ["--settings", "<settings-file>"]
-```
+Spine 5.0 adds **Remember + Improve**. It is off by default and deliberately conservative:
 
-四个易错点：
+- **Automatic:** structured memory for every finished task (goal, path taken, failed attempts, the fix that worked, evidence, cost); drafting candidate skills when two independent tasks or a before/after comparison support the same method; matching at most one skill to similar tasks; demoting on regression.
+- **Requires your authorisation:** A/B/C controlled trials (`npc learn evaluate`: baseline vs. baseline + skill vs. baseline + equal-length irrelevant text, same model and budget) and staged rollout (`npc learn rollout`: shadow → canary 10/25/50% → active).
+- **Not yet proven:** the only real trial so far showed no measurable gain. Whether a team using Spine for six months gets faster, cheaper and more reliable is an open question we intend to answer with data, not claims.
 
-- **`bin` 填真实可执行文件**（`claude`，PATH 上有；或写绝对路径），**不是 alias 名**。
-- **alias 后面的 flag 全挪进 `extra_args`**；npc 会拼成 `claude -p --output-format text <extra_args...>`，顺序无所谓。
-- **路径必须用绝对路径，`~` 不会展开**——`extra_args` 原样进 argv、不经过 shell，写 `~/...` 会被当字面量找不到文件。
-- 后端模型由 settings 文件决定时，**别再设 `model`**，否则会多传一个冲突的 `--model`。
+See [docs/learning.md](docs/learning.md) and [docs/skill-trial.md](docs/skill-trial.md).
 
-> 若 alias 里含内联环境变量（如 `FOO=bar claude ...`），`extra_args` 表达不了，需做一个真实 wrapper 脚本（如 `~/.local/bin/claude-qwen`，内部 `export` 后 `exec claude "$@"`），再把 `bin` 指向它的绝对路径。
+## Design principles
 
----
+1. **Generation ⊥ verification.** The executor never approves its own work. Model reviewers must be from a different vendor.
+2. **Structured records are the truth.** Decisions branch on JSON from `npc`, not on agent prose.
+3. **Fail closed.** Unknown cost settles at the reservation; ambiguous evidence is not a pass; unparseable streams are never "free".
+4. **Cheap models execute, premium models decide.** Low-cost models may generate code; orchestration and verification stay on stronger models.
+5. **The human authorises, the daemon executes.** Preview → digest → confirm for every commitment, budget change and executor switch.
 
-## 输出约定
+Full text: [docs/principles.md](docs/principles.md).
 
-- **stdout**：单行 JSON 对象，便于 bash 用 `jq` 取值
-- **stderr**：人类可读消息（`[npc] ...`）/ 警告（`[npc:warn] ...`）
-- **exit code**：
-  - `0` 成功
-  - `1` 业务失败（含 jq 表达式错、seq 越界、JSON 解析失败、pipeline 业务失败）
-  - `2` 用法错误（参数缺失 / 格式错）
-  - `3` 环境错误（非 git 仓库 / 缺 STATE_JSON / 缺 run.json）
-  - `4` 外部依赖缺失（codex / openspec / portable-timeout 未找到）
+## Project status
 
-错误输出格式：
+| Area | Status |
+| --- | --- |
+| Durable goals, daemon recovery, independent oracle, ledger | Stable since 3.x; used for this repository's own development |
+| Version series & challenge | Stable since 4.x |
+| Executor profiles | Built in; real-world recovery behaviour should be validated per executor |
+| Remember + Improve | New in 5.0, opt-in, benefit not yet demonstrated |
+| Known debt | Usage-stream accounting (`router.py`) and read-only directive detection (`remember.py`) are large and scheduled for slimming in 5.0.x — see [roadmap](docs/roadmap.md) |
 
-```json
-{"ok": false, "error": "seq_out_of_range", "message": "seq=99 超出 progress 数组长度（total=3）"}
-```
+## Documentation
 
----
+| Topic | Link |
+| --- | --- |
+| Install, upgrade, rollback | [INSTALL.md](INSTALL.md) |
+| Durable goal workflow | [plugins/agent-spine/commands/spine-goal.md](plugins/agent-spine/commands/spine-goal.md) |
+| Executor configuration | [plugins/agent-spine/README.md](plugins/agent-spine/README.md) |
+| Version series, migration | [docs/series.md](docs/series.md) |
+| Project learning, controlled trials | [docs/learning.md](docs/learning.md) · [docs/skill-trial.md](docs/skill-trial.md) |
+| Read-only collaboration probes | [docs/collaboration.md](docs/collaboration.md) |
+| Classic run workflow | [docs/usage.md](docs/usage.md) · [spine-run](plugins/agent-spine/commands/spine-run.md) |
+| CLI contract | [docs/cli.md](docs/cli.md) |
+| Architecture & decisions | [docs/design.md](docs/design.md) · [docs/principles.md](docs/principles.md) |
+| Releases & roadmap | [docs/release-5.0.0.md](docs/release-5.0.0.md) · [docs/roadmap.md](docs/roadmap.md) |
 
-## 端到端示例
+Most in-depth documentation is currently written in Chinese.
+
+## Development
 
 ```bash
-# 1. 初始化（落 run.json + active.json）
-npc init --auto
-
-# 2. 续跑判定
-RESUME=$(npc resume detect)
-NEXT_SEQ=$(echo "$RESUME" | jq -r '.next_seq')
-NEXT_PHASE=$(echo "$RESUME" | jq -r '.next_phase')
-# 主 session 据此决定走续跑还是新开
-
-# 3. 首次创建 plan
-npc state init-run --plan-order '["add-foo","add-bar","add-baz"]'
-
-# 4. 每个 change 的循环（典型形态）
-for SEQ in 1 2 3; do
-  CID=$(npc state get ".plan_order[$((SEQ-1))]" | tr -d '"')
-  npc state add-change $SEQ "$CID"
-
-  # 4.1 Implement — sub-agent 跑完后把 RESULT 行喂回
-  # 主 session 写 prompt → Agent(spine-coder) → 拿 RESULT 行
-  IMPL=$(npc implement record --seq $SEQ --result "$RESULT_LINE")
-  [ "$(echo "$IMPL" | jq -r '.ok')" = "true" ] || continue
-
-  # 4.2 Review-Fix 循环（高层一行）
-  R=$(npc review run --seq $SEQ --round 0)
-  N=0
-  while [ "$(echo "$R" | jq -r '.blocking')" -gt 0 ] \
-     && [ "$(echo "$R" | jq -r '.stale')" = "false" ] \
-     && [ $N -lt 20 ]; do
-    N=$((N+1))
-    # LLM 写 fix.prompt（基于 R.findings_path）→ Agent(spine-coder)
-    FIX=$(npc fix record --seq $SEQ --round $N --result "$FIX_RESULT_LINE")
-    [ "$(echo "$FIX" | jq -r '.ok')" = "true" ] || break
-    R=$(npc review run --seq $SEQ --round $N)
-  done
-
-  # 4.3 Archive 全流程一行
-  npc archive run --seq $SEQ
-done
-
-# 5. 收尾
-npc state finalize
-npc summary render
-npc index append
+uv sync --locked
+uv run pytest -q
+uv run npc --version
 ```
 
----
+Behaviour changes to Spine itself go through OpenSpec (`openspec/changes/`) and must ship with tests. Tests isolate state with `tmp_path` and fake subprocesses; they never touch your real `~/task_log`, goal store or agent credentials.
 
-## 运行轨迹外置
+## Contributing
 
-所有 state / event / summary / index 落在用户级目录，**工程内零侵入**：
+Issues and pull requests are welcome. Please:
 
-```
-~/task_log/
-├── .new-plan-review-schema.json           # codex output-schema（全用户共享）
-├── .session-cache/                        # SessionStart hook 落盘
-│   ├── sessions/<sid>.json
-│   └── by-cwd/<PROJ_KEY>.jsonl
-└── <PROJ_KEY>/                            # 与 ~/.claude/projects/ 同 mangle
-    ├── active.json                        # 指向当前 active run_ts
-    ├── index.jsonl                        # 跨 run 索引（每 run 一行 JSON）
-    ├── 2026-05-22-1545-plan-state.json    # 此 run 权威状态
-    ├── 2026-05-22-1545-plan-state.md      # 此 run 人类视图
-    └── 2026-05-22-1545/                   # 此 run 中间产物
-        ├── run.json                       # 该 run 的派生路径快照
-        ├── run.events.jsonl               # run 级聚合事件流
-        ├── run-summary.md                 # run 结束最终汇总
-        ├── 001-add-foo/
-        │   ├── change.md
-        │   ├── events.jsonl
-        │   ├── implement.prompt.md
-        │   ├── implement.summary.md
-        │   ├── round-0.focus.md
-        │   ├── round-0.review.json        # codex 结构化输出
-        │   ├── round-0.events.jsonl       # codex --json 事件流
-        │   ├── round-1.fix.findings.md    # review run 自动渲染（当 blocking>0）
-        │   ├── round-1.fix.prompt.md
-        │   └── round-1.fix.summary.md
-        └── 002-add-bar/
-            └── ...
-```
-
-`PROJ_KEY` 是工程根路径中 `/` 替换为 `-` 的结果（与 `~/.claude/projects/` 编码一致），方便 agent 跨工程串联 Claude Code transcript 做学习。
-
----
-
-## 项目结构
-
-```
-agent-spine/
-├── README.md
-├── CLAUDE.md                   # 项目级 agent 指引（npc 边界 / spec 纪律）
-├── INSTALL.md                  # 面向 agent 的逐步安装指南
-├── pyproject.toml              # uv 管理；scripts: npc -> npc.cli:main
-├── .claude-plugin/
-│   └── marketplace.json        # 仓库根 = 一个 Claude Code marketplace
-├── plugins/agent-spine/        # 唯一 plugin（智能层）
-│   ├── .claude-plugin/plugin.json
-│   ├── commands/               # spine-run.md / spine-spec.md / spine-analyze.md
-│   ├── agents/                 # spine-coder.md / spine-spec-writer.md
-│   ├── hooks/                  # hooks.json + verify-subagent-result.sh
-│   └── scripts/                # spine-coder-mimo.sh（coder 路由到 MiMo 廉价层）
-├── docs/
-│   ├── design.md               # 总体方案 + 设计决策记录
-│   ├── principles.md           # 宪法：4 条不变量
-│   ├── cli.md                  # npc CLI 完整契约
-│   ├── usage.md                # 推荐用法：CLI + plugin + CLAUDE.md 三层配置
-│   └── optimization-proposals/ # /spine-analyze 产出的自迭代建议
-├── openspec/                   # 本仓库自身的 SDD change 流（harness 改动一律走 spec）
-├── src/npc/                    # 确定性执行层（Python 包名即 npc）
-│   ├── cli.py                  # argparse dispatcher + 惰性导入 handler
-│   ├── paths.py / state.py / events.py / resume.py / repair.py   # run 上下文与状态
-│   ├── pipeline.py             # 高层 pipeline：review run / archive run / record
-│   ├── plan.py / spec_analyze.py / spec_pipeline.py / spec_report.py  # SDD 门与 spec 流水线
-│   ├── coder.py / agent.py / templates.py / focus.py / fixer.py  # sub-agent prompt 与调度
-│   ├── review.py / trend.py / schema.py                          # review 派生指标与 stale 检测
-│   ├── config.py / engines.py / settings_auth.py                 # review 引擎（codex|claude）与路由
-│   ├── git_ops.py / git_chain.py / merge_queue.py / deliver.py   # git 卫生、commit chain、合并队列、对外动作
-│   ├── verify.py / doctor.py / status.py / cost.py / clean.py    # 质量门、体检、运维
-│   ├── telemetry.py / summary.py / auto_decide.py                # 跨 run 指标、收尾、--auto 决策器
-│   └── ...
-└── tests/                      # pytest 套件：1200+ 测试，与 src/npc 模块一一对应
-```
-
----
-
-## 测试
-
-```bash
-uv run pytest -q                          # 跑全部（1200+ 测试）
-uv run pytest tests/test_pipeline.py -v   # 跑 pipeline 模块
-uv run pytest tests/test_agent.py -v      # 跑 agent prompt 模块
-uv run pytest -k phase --tb=short         # 按名称过滤
-uv run pytest --cov=npc                   # 覆盖率（包名是 npc）
-```
-
-所有测试用 `tmp_path` + monkeypatch 隔离，不污染真实 `~/task_log` 或 `~/.claude`。`codex` / `openspec` 子进程在测试中通过 monkeypatch 替换为 fake。
-
----
-
-## 设计哲学
-
-- **分清"决策"与"动作"**：LLM 强项是语义判断与人机交互，软件强项是确定性的状态 / 字符串 / 子进程编排，两者各司其职。更进一步——`--auto` 模式下，凡能由 progress / blocking 趋势**机械判定**的决策点（continue-retry / skip / force-archive / abort）也下沉给 `npc auto-decide`，LLM 不再为例行选择打断用户
-- **LLM 不做数据搬运**：子命令自包含 resolve 路径、高层 pipeline 把"focus 渲染 + 子进程调度 + 状态装订"打包成一行 JSON、sub-agent prompt 模板下沉到 CLI 包资源不流过主 session context、例行决策下沉到 `auto-decide`——主 session 的注意力从搬运 / 拼接 / 例行决策中逐层释放
-- **引擎可插拔**：review 管线对 `codex` / `claude` 做抽象，同一份 focus prompt 可换后端（含经 `--settings` 路由到 qwen / deepseek 等自定义 claude 配置），不绑定单一工具
-- **stdout JSON + exit code 是通信契约**：主 session 用 `jq` 取字段，用 `$?` 分支错误；不再解析自然语言
-- **状态原子化 + 可自愈**：每次 STATE_JSON 改动用 tmp + `os.replace` 并同步重写 STATE_MD，杜绝漂移；当 git HEAD 与 task_log 漂移时，`npc state repair` 把对应 progress 退回 pending 重新对齐
-- **运行轨迹外置 + 学习入口结构化**：`~/task_log/<PROJ_KEY>/index.jsonl` 是跨 run 学习的稳定入口
-- **不依赖 Claude Code 也能跑**：`npc` 是独立 CLI 程序，可在 CI / 普通终端手工调试时单独运行（不像 MCP server 必须挂在 LLM agent 里），便于回归测试与契约演化
-
----
+- describe the behaviour change as an OpenSpec change or a clear scenario,
+- add or update tests under `tests/`,
+- keep the core invariants in [docs/principles.md](docs/principles.md) intact.
 
 ## License
 
-MIT
+[MIT](LICENSE)
