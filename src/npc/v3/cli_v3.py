@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -31,9 +32,16 @@ def _resolve_repo_root(explicit_repo: str | None = None) -> Path:
     return base
 
 
+def _resolve_db_path(args: argparse.Namespace, repo_root: Path | None = None) -> Path:
+    db = getattr(args, "db", None) or os.environ.get("SPINE_DB_PATH")
+    if db:
+        return Path(db)
+    root = repo_root if repo_root is not None else _resolve_repo_root(getattr(args, "repo", None))
+    return default_db_path(root)
+
+
 def _store_from_args(args: argparse.Namespace) -> SpineStore:
-    db = getattr(args, "db", None)
-    path = Path(db) if db else default_db_path(_resolve_repo_root(getattr(args, "repo", None)))
+    path = _resolve_db_path(args)
     if hasattr(args, "caller"):
         return host.HostStore(path, args.caller, approval_id=getattr(args, "approval_id", None),
                               revision=getattr(args, "revision", None))
@@ -132,6 +140,7 @@ def register_v3_parsers(sub: argparse._SubParsersAction) -> None:
     p_start.add_argument("--goal-id", required=True)
     p_start.add_argument("--plan-digest", required=True)
     p_start.add_argument("--start-key", required=True)
+    p_start.add_argument("--adopted-offer", default=None, help="显式确认采纳的初始规划建议 offer_id（或 none）")
     p_start.set_defaults(handler=cmd_goal_start, _cmd_path="goal start")
 
     p_worker = sub_goal.add_parser("set-worker", help="检查点预览并确认更换执行端")
@@ -277,7 +286,7 @@ def cmd_goal_create(args: argparse.Namespace) -> None:
         if args.continue_from is not None:
             if not args.change or not args.continue_from.strip():
                 raise ValueError("--continue-from requires a parent ID and --change")
-            db = Path(args.db) if args.db else default_db_path(root)
+            db = _resolve_db_path(args, root)
             if not db.is_file():
                 raise NotFoundError("no existing goal database for continuation")
             store = _store_from_args(args)
@@ -359,7 +368,13 @@ def cmd_goal_start(args):
     try:
         if not args.start_key.strip():
             raise ValueError("nonempty --start-key required")
-        goal = _store_from_args(args).start(args.goal_id, args.plan_digest, args.start_key, args.caller)
+        goal = _store_from_args(args).start(
+            args.goal_id,
+            args.plan_digest,
+            args.start_key,
+            args.caller,
+            adopted_offer=getattr(args, "adopted_offer", None),
+        )
         _io.emit({"ok": True, "goal": goal})
     except Exception as exc:
         _io.emit_error("goal_start_failed", str(exc), exit_code=1)
@@ -392,7 +407,7 @@ def cmd_goal_series(args: argparse.Namespace) -> None:
 
 def cmd_goal_challenge(args: argparse.Namespace) -> None:
     try:
-        path = Path(args.db) if args.db else default_db_path(_resolve_repo_root())
+        path = _resolve_db_path(args)
         if not path.is_file():
             raise ValueError("challenge_missing_goal_db")
         result = challenge.compare(

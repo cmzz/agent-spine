@@ -246,7 +246,7 @@ def _render_svg_chart(checkpoints: list[dict[str, Any]]) -> str:
         if cp.get("metric_value") is not None
     ]
     if not pts:
-        return "<p style='color:#6e6e73;font-size:13px'>No verified metric checkpoints yet.</p>"
+        return "<p class='meta'>No verified metric checkpoints yet.</p>"
     w, h, pad = 560, 160, 24
     ys = [p[1] for p in pts]
     ymin, ymax = min(ys), max(ys)
@@ -268,16 +268,61 @@ def _render_svg_chart(checkpoints: list[dict[str, Any]]) -> str:
     )
 
 
+def _render_compounding_card_html(store: SpineStore, repo_root: str) -> str:
+    """Render read-only project compounding & learning summary without mutating DB."""
+    from . import experience, learning, outcomes
+
+    repo_out = outcomes.project_repo_outcomes(store, repo_root)["summary"]
+    learn_stat = learning.status(store, repo_root)
+    exps = experience.list_experiences(store, repo_root)
+    active_exps = sum(1 for e in exps if e.get("state") in ("active", "canary"))
+    shadow_exps = sum(1 for e in exps if e.get("state") == "shadow")
+    active_skills = sum(1 for c in learn_stat.get("candidates", []) if c.get("state") == "active")
+    c_eff = (
+        f"${repo_out['effective_cost_per_accepted_usd']:.4f}"
+        if repo_out["effective_cost_per_accepted_usd"] is not None
+        else "unsettled / pending"
+    )
+    med_t = (
+        f"{repo_out['median_time_to_verified_sec']:.1f}s"
+        if repo_out["median_time_to_verified_sec"] is not None
+        else "—"
+    )
+    fp_pct = f"{repo_out['first_pass_rate'] * 100:.1f}%"
+    return (
+        "<div class='card'><h3>Project Compounding &amp; Learning Ledger</h3>"
+        "<div class='metrics-row'>"
+        f"<div><span class='meta'>Accepted Goals</span><div class='stat'>{repo_out['accepted_count']}/{repo_out['goal_count']}</div></div>"
+        f"<div><span class='meta'>First-Pass Rate</span><div class='stat'>{html.escape(fp_pct)}</div></div>"
+        f"<div><span class='meta'>Effective Cost / Accepted</span><div class='stat'>{html.escape(c_eff)}</div></div>"
+        f"<div><span class='meta'>Median Time to Verified</span><div class='stat'>{html.escape(med_t)}</div></div>"
+        "</div>"
+        f"<p class='meta'>Active/Canary Experiences: <b>{active_exps}</b> · Shadow: <b>{shadow_exps}</b> · "
+        f"Active Skills: <b>{active_skills}</b> · Learning Overhead: <b>${repo_out['total_learning_overhead_usd']:.4f}</b> · "
+        f"Challenge Regressions: <b>{repo_out['challenge_regressions']}</b></p>"
+        "</div>"
+    )
+
+
 def render_dashboard_html(store: SpineStore, goal_id: str | None = None) -> str:
-    goals = store.list_goals()
-    selected = None
-    if goal_id:
-        selected = build_digest_data(store, goal_id)
-    elif goals:
-        selected = build_digest_data(store, goals[0]["goal_id"])
+    with store._ro() as conn:
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+        snap = _Snapshot(conn)
+        goals = snap.list_goals()
+        selected = None
+        if goal_id:
+            selected = _snapshot(snap, goal_id)
+        elif goals:
+            selected = _snapshot(snap, goals[0]["goal_id"])
+        compounding_html = (
+            _render_compounding_card_html(snap, str(selected["goal"]["repo_root"]))
+            if selected is not None
+            else ""
+        )
 
     if selected is None:
-        body = "<p>No Spine goals yet. Run <code>npc goal create ...</code> to start.</p>"
+        body = "<div class='card'><p>No Spine goals yet. Run <code>npc goal create ...</code> to start.</p></div>"
     else:
         g = selected["goal"]
         b = selected["budget"]
@@ -286,61 +331,87 @@ def render_dashboard_html(store: SpineStore, goal_id: str | None = None) -> str:
             "attempts": selected["recent_attempts"], "evidence": s["proof"]}, ensure_ascii=False, indent=2))
         chart = _render_svg_chart(selected["checkpoints"])
         notice = _lease_notice(s)
-        lease_html = f"<p>{html.escape(notice)}</p>" if notice else ""
+        lease_html = f"<p class='warn-text'>{html.escape(notice)}</p>" if notice else ""
         tasks_rows = "".join(
-            f"<tr><td><code>{html.escape(t['task_id'])}</code></td>"
-            f"<td>{html.escape(t['subject'])}</td>"
-            f"<td><span class='badge'>{html.escape(t['status'])}</span></td>"
-            f"<td>{t['retry_count']}/{t['max_retries']}</td></tr>"
+            f"<tr><td><code>{html.escape(str(t['task_id']))}</code></td>"
+            f"<td>{html.escape(str(t['subject']))}</td>"
+            f"<td><span class='badge'>{html.escape(str(t['status']))}</span></td>"
+            f"<td>{int(t['retry_count'])}/{int(t['max_retries'])}</td></tr>"
             for t in selected["tasks"]
         )
         approvals_html = "".join(
-            f"<div class='card warn'><b>{html.escape(a['title'])}</b> "
-            f"(<code>{html.escape(a['approval_id'])}</code>)</div>"
+            f"<div class='card warn'><b>{html.escape(str(a['title']))}</b> "
+            f"(<code>{html.escape(str(a['approval_id']))}</code>)</div>"
             for a in selected["pending_approvals"]
-        ) or "<p style='color:#6e6e73;font-size:13px'>No pending human approvals.</p>"
+        ) or "<p class='meta'>No pending human approvals.</p>"
         body = f"""
         <div class='grid'>
           <div class='card'>
-            <h3>{html.escape(g['title'])} <span class='badge'>{html.escape(g['phase'])}</span></h3>
-            <p class='meta'>Goal <code>{html.escape(g['goal_id'])}</code> · rev {g['revision']} ·
-            Worker <code>{html.escape(g['generator_profile'])}</code></p>
-            <p>Current <code>{html.escape(s['current_sha'] or '—')}</code><br>
-            Delivery <code>{html.escape(s['delivery_sha'] or '—')}</code></p>
-            <p>{s['verification']} · {s['passed']}/{s['required']} · Missing {html.escape(', '.join(s['missing']) or '—')}</p>
-            <p>Baseline {s['baseline']} · target {s['target']} · model review {html.escape(s['model_review'])}</p>
+            <h3>{html.escape(str(g['title']))} <span class='badge'>{html.escape(str(g['phase']))}</span></h3>
+            <p class='meta'>Goal <code>{html.escape(str(g['goal_id']))}</code> · rev {int(g['revision'])} ·
+            Worker <code>{html.escape(str(g['generator_profile']))}</code></p>
+            <p>Current <code>{html.escape(str(s['current_sha'] or '—'))}</code><br>
+            Delivery <code>{html.escape(str(s['delivery_sha'] or '—'))}</code></p>
+            <p>{html.escape(str(s['verification']))} · {html.escape(str(s['passed']))}/{html.escape(str(s['required']))} · Missing {html.escape(', '.join(s['missing']) or '—')}</p>
+            <p>Baseline {html.escape(str(s['baseline']))} · target {html.escape(str(s['target']))} · model review {html.escape(str(s['model_review']))}</p>
           </div>
           <div class='card'>
             <h3>Budget Ledger</h3>
             <p>Committed ${b['total_committed_usd']:.6f} · Reserved ${b['total_reserved_usd']:.6f}</p>
             {lease_html}
-            <p>Next {html.escape(s['next_action'])} · wake {s['wake_at']} · {html.escape(s['reason'] or '')}</p>
+            <p>Next {html.escape(str(s['next_action']))} · wake {html.escape(str(s['wake_at']))} · {html.escape(str(s['reason'] or ''))}</p>
             <p class='big'>${b['total_used_usd']:.4f} <span class='meta'>/ ${b['total_budget_usd']:.2f} total</span></p>
-            <p class='meta'>Today ({b['utc_day']}): ${b['today_used_usd']:.4f} / ${b['daily_budget_usd']:.2f}</p>
+            <p class='meta'>Today ({html.escape(str(b['utc_day']))}): ${b['today_used_usd']:.4f} / ${b['daily_budget_usd']:.2f}</p>
           </div>
         </div>
+        {compounding_html}
         <details class="card"><summary>Evidence, worker and host history</summary><pre>{trace}</pre></details>
-        <div class='card'><h3>Hill-Climbing Trajectory (Best: {g['best_metric']})</h3>{chart}</div>
+        <div class='card'><h3>Hill-Climbing Trajectory (Best: {html.escape(str(g['best_metric']))})</h3>{chart}</div>
         <div class='card'><h3>Pending Human Sign-Off</h3>{approvals_html}</div>
         <div class='card'><h3>Task Ready-Queue &amp; DAG</h3>
-          <table><thead><tr><th>ID</th><th>Subject</th><th>Status</th><th>Retries</th></tr></thead>
-          <tbody>{tasks_rows}</tbody></table>
+          <div class='table-scroll'><table><thead><tr><th>ID</th><th>Subject</th><th>Status</th><th>Retries</th></tr></thead>
+          <tbody>{tasks_rows}</tbody></table></div>
         </div>
         """
 
     return f"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Spine {__version__} Mission Control</title>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spine {__version__} Mission Control</title>
 <style>
-body{{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f5f5f7;color:#1d1d1f;margin:0;padding:24px}}
-pre,code{{white-space:pre-wrap;overflow-wrap:anywhere}}\n.wrap{{max-width:980px;margin:0 auto}}
+:root{{
+  color-scheme:light dark;
+  --bg:#f5f5f7;--surface:#ffffff;--text:#1d1d1f;--muted:#6e6e73;
+  --accent:#0071e3;--badge-bg:#e8f0fe;--border:#e5e5ea;--warn:#ff9f0a;
+  --shadow:0 1px 4px rgba(0,0,0,.06);
+}}
+@media (prefers-color-scheme: dark){{
+  :root{{
+    --bg:#000000;--surface:#1c1c1e;--text:#f5f5f7;--muted:#98989d;
+    --accent:#0a84ff;--badge-bg:rgba(10,132,255,.18);--border:#2c2c2e;--warn:#ffd60a;
+    --shadow:0 2px 8px rgba(0,0,0,.45);
+  }}
+}}
+*{{box-sizing:border-box}}
+body{{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif;background:var(--bg);color:var(--text);margin:0;padding:24px;line-height:1.45}}
+pre,code{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}}
+.wrap{{max-width:980px;margin:0 auto}}
 .grid{{display:grid;grid-template-columns:2fr 1fr;gap:16px}}
-.card{{background:#fff;border-radius:14px;padding:18px 20px;margin-bottom:16px;box-shadow:0 1px 4px rgba(0,0,0,.06)}}
-.warn{{border-left:4px solid #ff9f0a}}
-.badge{{background:#e8f0fe;color:#0071e3;padding:2px 8px;border-radius:999px;font-size:12px}}
-.meta{{color:#6e6e73;font-size:13px}}
+.metrics-row{{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:10px 0}}
+.stat{{font-size:18px;font-weight:600;margin-top:2px}}
+.card{{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:18px 20px;margin-bottom:16px;box-shadow:var(--shadow)}}
+.warn{{border-left:4px solid var(--warn)}}
+.warn-text{{color:var(--warn);font-weight:500}}
+.badge{{background:var(--badge-bg);color:var(--accent);padding:2px 9px;border-radius:999px;font-size:12px;font-weight:500}}
+.meta{{color:var(--muted);font-size:13px}}
 .big{{font-size:24px;font-weight:600;margin:6px 0}}
+.table-scroll{{overflow-x:auto}}
 table{{width:100%;border-collapse:collapse;font-size:13px}}
-th,td{{text-align:left;padding:8px;border-bottom:1px solid #eee}}
+th,td{{text-align:left;padding:8px;border-bottom:1px solid var(--border)}}
+@media (max-width: 820px){{
+  body{{padding:14px}}
+  .grid{{grid-template-columns:1fr}}
+  .metrics-row{{grid-template-columns:repeat(2,minmax(0,1fr))}}
+}}
 </style></head><body><div class="wrap">
 <h1>Spine {__version__} · Mission Control</h1>{body}
 </div></body></html>"""

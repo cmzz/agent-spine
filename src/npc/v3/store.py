@@ -53,6 +53,14 @@ class ConflictError(StoreError):
     """Raised on CAS revision mismatch, stale lease, or duplicate idempotency."""
 
 
+class CapabilityCommitRejectedError(ConflictError):
+    """Raised when a dispatch-bound capability records a terminal/failed observation prior to commit."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 class BudgetExceededError(StoreError):
     """Raised when reserving budget would breach total or daily USD cap."""
 
@@ -360,6 +368,27 @@ def _bootstrap_schema(conn: sqlite3.Connection) -> None:
             delay = min(0.2, delay * 2)
 
 
+def _is_explicit_invalid_or_reserved_usage(raw_us: Any, *, actual_usd: Any = None) -> bool:
+    """Return True when an explicit usage_source is non-string, whitespace-only, or non-measured fallback.
+
+    An explicit empty string ``""`` is only valid for zero-dollar pre-dispatch cancellation (``actual_usd == 0.0``);
+    any positive or unknown spend accompanied by ``usage_source=""`` fails closed as unmeasured.
+    """
+    if raw_us is None:
+        return False
+    if not isinstance(raw_us, str):
+        return True
+    if raw_us == "":
+        return not (
+            actual_usd is not None
+            and not isinstance(actual_usd, bool)
+            and isinstance(actual_usd, (int, float))
+            and math.isfinite(float(actual_usd))
+            and float(actual_usd) == 0.0
+        )
+    return raw_us.strip().lower() in ("", "reserved", "estimated", "unknown", "unmeasured")
+
+
 class SpineStore:
     """Thread-safe, crash-safe SQLite WAL store for Spine 3.0."""
 
@@ -661,10 +690,10 @@ class SpineStore:
 
     def _row_to_goal(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
-        d["protected_paths"] = json.loads(d.pop("protected_paths_json"))
-        d["protected_hashes"] = json.loads(d.pop("protected_hashes_json"))
-        for key in ("contract","final","rewarded","baseline"):
-            d[key] = json.loads(d.pop(key+"_json") or "null")
+        d["protected_paths"] = json.loads(d.pop("protected_paths_json", "[]") or "[]")
+        d["protected_hashes"] = json.loads(d.pop("protected_hashes_json", "{}") or "{}")
+        for key in ("contract", "final", "rewarded", "baseline"):
+            d[key] = json.loads(d.pop(key + "_json", None) or "null")
         raw_hh = d.pop("holdout_hashes_json", "{}")
         d["holdout_hashes"] = json.loads(raw_hh) if raw_hh else {}
         return d
@@ -935,6 +964,17 @@ class SpineStore:
             if self._count_replan_slots_in_conn(conn, goal_id, reservation_id) >= int(max_replans):
                 raise ConflictError(f"max_replans={max_replans} exceeded for {goal_id}")
 
+            for item_chk in new_tasks:
+                if isinstance(item_chk, dict) and "priority" in item_chk and item_chk["priority"] is not None:
+                    raw_p = item_chk["priority"]
+                    if isinstance(raw_p, bool):
+                        raise ValueError("invalid task priority")
+                    try:
+                        p_int = int(raw_p)
+                    except (TypeError, ValueError, OverflowError) as exc:
+                        raise ValueError("invalid task priority") from exc
+                    if p_int < -(1 << 63) or p_int > (1 << 63) - 1:
+                        raise ValueError("invalid task priority")
             new_rev = int(expected_revision) + 1
             conn.execute(
                 "UPDATE goals SET revision = ?, updated_at = ? WHERE goal_id = ?",
@@ -958,7 +998,15 @@ class SpineStore:
         with self._ro() as conn:
             return policy.plan_digest(conn, goal_id)
 
-    def start(self, goal_id: str, plan_digest: str, start_key: str, host: str = "cli"):
+    def start(
+        self,
+        goal_id: str,
+        plan_digest: str,
+        start_key: str,
+        host: str = "cli",
+        *,
+        adopted_offer: str | None = None,
+    ):
         with self._tx() as conn:
             goal = conn.execute("SELECT * FROM goals WHERE goal_id=?", (goal_id,)).fetchone()
             if not goal or not goal["contract_json"] or not start_key:
@@ -966,12 +1014,184 @@ class SpineStore:
             if goal["start_key"]:
                 if goal["start_key"] != start_key or goal["initial_digest"] != plan_digest:
                     raise ConflictError("initial plan already sealed")
+                if adopted_offer is not None:
+                    raw_retry_off = str(adopted_offer).strip()
+                    norm_retry_off = "none" if raw_retry_off.lower() in ("", "none") else raw_retry_off
+                    ev_row = conn.execute(
+                        "SELECT payload_json FROM events WHERE goal_id=? AND kind='goal.started' ORDER BY seq DESC LIMIT 1",
+                        (goal_id,),
+                    ).fetchone()
+                    if ev_row is not None and ev_row["payload_json"]:
+                        try:
+                            ev_payload = json.loads(ev_row["payload_json"])
+                        except (ValueError, TypeError):
+                            ev_payload = None
+                        if (
+                            isinstance(ev_payload, dict)
+                            and "adopted_offer" in ev_payload
+                            and ev_payload["adopted_offer"] is not None
+                        ):
+                            raw_sealed_off = str(ev_payload["adopted_offer"]).strip()
+                            norm_sealed_off = (
+                                "none" if raw_sealed_off.lower() in ("", "none") else raw_sealed_off
+                            )
+                            if norm_retry_off != norm_sealed_off:
+                                raise ConflictError("initial plan already sealed")
             else:
                 if policy.plan_digest(conn, goal_id) != plan_digest or goal["phase"] != "active":
                     raise ConflictError("plan incomplete or changed")
-                conn.execute("UPDATE goals SET initial_digest=?,start_key=?,revision=revision+1 WHERE goal_id=?",
-                             (plan_digest,start_key,goal_id))
-                self._append_event(conn,goal_id,"goal.started",{"host":host,"digest":plan_digest})
+                pre_rev = int(goal["revision"])
+                repo_root = str(goal["repo_root"])
+                has_exp_uses = (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='learn_experience_uses'"
+                    ).fetchone()
+                    is not None
+                )
+                has_legacy_uses = (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='learn_uses'"
+                    ).fetchone()
+                    is not None
+                )
+                resolved_adopted = "none"
+                if adopted_offer is not None:
+                    raw_off = str(adopted_offer).strip()
+                    if raw_off.lower() in ("", "none"):
+                        if has_exp_uses:
+                            conn.execute(
+                                """UPDATE learn_experience_uses
+                                   SET phase='not_sent'
+                                   WHERE project=? AND goal_id=? AND role='planner' AND phase='offered'""",
+                                (repo_root, goal_id),
+                            )
+                        if has_legacy_uses:
+                            conn.execute(
+                                """UPDATE learn_uses
+                                   SET phase='not_sent'
+                                   WHERE project=? AND goal=? AND role='planner' AND phase='offered'""",
+                                (repo_root, goal_id),
+                            )
+                        resolved_adopted = "none"
+                    else:
+                        exp_off_row = (
+                            conn.execute(
+                                """SELECT dispatch FROM learn_experience_uses
+                                   WHERE project=? AND goal_id=? AND role='planner'
+                                     AND phase='offered' AND dispatch=?""",
+                                (repo_root, goal_id, raw_off),
+                            ).fetchone()
+                            if has_exp_uses
+                            else None
+                        )
+                        leg_off_row = (
+                            conn.execute(
+                                """SELECT dispatch FROM learn_uses
+                                   WHERE project=? AND goal=? AND role='planner'
+                                     AND phase='offered' AND dispatch=?""",
+                                (repo_root, goal_id, raw_off),
+                            ).fetchone()
+                            if has_legacy_uses
+                            else None
+                        )
+                        if exp_off_row is None and leg_off_row is None:
+                            raise ConflictError("unknown or superseded adopted_offer")
+                        if has_exp_uses:
+                            conn.execute(
+                                """UPDATE learn_experience_uses
+                                   SET phase = CASE WHEN dispatch=? THEN 'matched' ELSE 'not_sent' END
+                                   WHERE project=? AND goal_id=? AND role='planner' AND phase='offered'""",
+                                (raw_off, repo_root, goal_id),
+                            )
+                        if has_legacy_uses:
+                            conn.execute(
+                                """UPDATE learn_uses
+                                   SET phase = CASE WHEN dispatch=? THEN 'offered' ELSE 'not_sent' END
+                                   WHERE project=? AND goal=? AND role='planner' AND phase='offered'""",
+                                (raw_off, repo_root, goal_id),
+                            )
+                        resolved_adopted = raw_off
+                elif has_exp_uses or has_legacy_uses:
+                    from . import contracts as _contracts
+
+                    off_rows = (
+                        conn.execute(
+                            """SELECT dispatch, experience_id, created FROM learn_experience_uses
+                               WHERE project=? AND goal_id=? AND role='planner' AND phase='offered'
+                               ORDER BY created DESC, rowid DESC""",
+                            (repo_root, goal_id),
+                        ).fetchall()
+                        if has_exp_uses
+                        else []
+                    )
+                    leg_rows = (
+                        conn.execute(
+                            """SELECT dispatch, skill, created FROM learn_uses
+                               WHERE project=? AND goal=? AND role='planner' AND phase='offered'
+                               ORDER BY created DESC, rowid DESC""",
+                            (repo_root, goal_id),
+                        ).fetchall()
+                        if has_legacy_uses
+                        else []
+                    )
+                    latest_exp = off_rows[0] if off_rows else None
+                    latest_leg = leg_rows[0] if leg_rows else None
+                    chosen_disp: str | None = None
+                    if latest_exp is not None and (
+                        latest_leg is None or float(latest_exp["created"]) >= float(latest_leg["created"])
+                    ):
+                        expected_disp = "plan-" + _contracts.digest(
+                            [goal_id, f"exp:{latest_exp['experience_id']}", pre_rev]
+                        )
+                        if str(latest_exp["dispatch"]) == expected_disp:
+                            chosen_disp = str(latest_exp["dispatch"])
+                    elif latest_leg is not None:
+                        expected_leg_disp = "plan-" + _contracts.digest(
+                            [goal_id, str(latest_leg["skill"]), pre_rev]
+                        )
+                        if str(latest_leg["dispatch"]) == expected_leg_disp:
+                            chosen_disp = str(latest_leg["dispatch"])
+                    if chosen_disp is not None:
+                        if has_exp_uses:
+                            conn.execute(
+                                """UPDATE learn_experience_uses
+                                   SET phase = CASE WHEN dispatch=? THEN 'matched' ELSE 'not_sent' END
+                                   WHERE project=? AND goal_id=? AND role='planner' AND phase='offered'""",
+                                (chosen_disp, repo_root, goal_id),
+                            )
+                        if has_legacy_uses:
+                            conn.execute(
+                                """UPDATE learn_uses
+                                   SET phase = CASE WHEN dispatch=? THEN 'offered' ELSE 'not_sent' END
+                                   WHERE project=? AND goal=? AND role='planner' AND phase='offered'""",
+                                (chosen_disp, repo_root, goal_id),
+                            )
+                        resolved_adopted = chosen_disp
+                    else:
+                        if has_exp_uses:
+                            conn.execute(
+                                """UPDATE learn_experience_uses
+                                   SET phase='not_sent'
+                                   WHERE project=? AND goal_id=? AND role='planner' AND phase='offered'""",
+                                (repo_root, goal_id),
+                            )
+                        if has_legacy_uses:
+                            conn.execute(
+                                """UPDATE learn_uses
+                                   SET phase='not_sent'
+                                   WHERE project=? AND goal=? AND role='planner' AND phase='offered'""",
+                                (repo_root, goal_id),
+                            )
+                conn.execute(
+                    "UPDATE goals SET initial_digest=?,start_key=?,revision=revision+1 WHERE goal_id=?",
+                    (plan_digest, start_key, goal_id),
+                )
+                self._append_event(
+                    conn,
+                    goal_id,
+                    "goal.started",
+                    {"host": host, "digest": plan_digest, "adopted_offer": resolved_adopted},
+                )
         return self.get_goal(goal_id)
 
     def add_task(
@@ -1032,6 +1252,14 @@ class SpineStore:
                     raise NotFoundError(f"dependency task not found: {dep}")
                 if drow["status"] == "obsolete":
                     raise ValueError(f"cannot depend on obsolete task: {dep}")
+            if isinstance(priority, bool):
+                raise ValueError("invalid task priority")
+            try:
+                prio_i64 = int(priority)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("invalid task priority") from exc
+            if prio_i64 < -(1 << 63) or prio_i64 > (1 << 63) - 1:
+                raise ValueError("invalid task priority")
             conn.execute(
                 """
                 INSERT INTO tasks (
@@ -1067,9 +1295,9 @@ class SpineStore:
 
     def _row_to_task(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
-        d["scenario_ids"] = json.loads(d.pop("scenario_ids_json"))
-        d["depends_on"] = json.loads(d.pop("depends_on_json"))
-        d["write_scopes"] = json.loads(d.pop("write_scopes_json"))
+        d["scenario_ids"] = json.loads(d.pop("scenario_ids_json", "[]") or "[]")
+        d["depends_on"] = json.loads(d.pop("depends_on_json", "[]") or "[]")
+        d["write_scopes"] = json.loads(d.pop("write_scopes_json", "[]") or "[]")
         return d
 
     def get_task(self, task_id: str) -> dict[str, Any]:
@@ -1339,7 +1567,7 @@ class SpineStore:
             if verify_current:
                 # No outside work happens between accepting this assignment and
                 # checking the existing SHA. Record both in one durable transaction.
-                conn.execute("""UPDATE attempts SET status='committed',candidate_commit=?,
+                conn.execute("""UPDATE attempts SET status='committed',usage_source='oracle',candidate_commit=?,
                         actual_usd=0,artifact_hash=? WHERE attempt_id=?""",
                         (base_commit,hashlib.sha256(base_commit.encode()).hexdigest(),aid))
                 self._append_event(conn,goal_id,"attempt.committed",{
@@ -1349,12 +1577,11 @@ class SpineStore:
 
     def _row_to_attempt(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
-        d["oracle_receipt"] = (
-            json.loads(d.pop("oracle_receipt_json")) if d["oracle_receipt_json"] else None
-        )
+        raw_or = d.pop("oracle_receipt_json", None)
+        d["oracle_receipt"] = json.loads(raw_or) if raw_or else None
         raw_er = d.pop("evidence_review_json", None)
         d["evidence_review"] = json.loads(raw_er) if raw_er else None
-        d["review_groups"] = json.loads(d.pop("review_groups_json") or "{}")
+        d["review_groups"] = json.loads(d.pop("review_groups_json", "{}") or "{}")
         return d
 
     def get_attempt(self, attempt_id: str) -> dict[str, Any]:
@@ -1420,10 +1647,25 @@ class SpineStore:
         input_tokens: int = 0,
         output_tokens: int = 0,
         cached_input_tokens: int = 0,
-        usage_source: str = "",
+        usage_source: str | None = None,
     ) -> None:
         """Persist measured worker cost/tokens on a running attempt (e.g. before git_lookup_retry)."""
         now = _utc_now()
+        has_valid_actual = (
+            actual_usd is not None
+            and not isinstance(actual_usd, bool)
+            and isinstance(actual_usd, (int, float))
+            and math.isfinite(float(actual_usd))
+            and float(actual_usd) >= 0.0
+        )
+        stored_us = (
+            "reserved"
+            if (
+                (not has_valid_actual)
+                or _is_explicit_invalid_or_reserved_usage(usage_source, actual_usd=actual_usd)
+            )
+            else (usage_source.strip() if isinstance(usage_source, str) and usage_source.strip() else "reported")
+        )
         with self._tx() as conn:
             conn.execute(
                 """
@@ -1436,8 +1678,8 @@ class SpineStore:
                 WHERE attempt_id = ? AND status = 'running'
                 """,
                 (
-                    float(actual_usd) if (actual_usd is not None and math.isfinite(actual_usd)) else None,
-                    int(cached_input_tokens), "reserved" if actual_usd is None else usage_source or "reported",
+                    float(actual_usd) if has_valid_actual else None,
+                    int(cached_input_tokens), stored_us,
                     int(input_tokens),
                     int(input_tokens),
                     int(output_tokens),
@@ -1555,9 +1797,15 @@ class SpineStore:
         input_tokens: int = 0,
         output_tokens: int = 0,
         allow_expired_recovery: bool = False,
+        usage_source: str | None = None,
     ) -> dict[str, Any]:
         """Record candidate commit and settle actual cost (releasing pre-dispatch reservation)."""
-        if not math.isfinite(actual_usd) or actual_usd < 0:
+        if (
+            isinstance(actual_usd, bool)
+            or not isinstance(actual_usd, (int, float))
+            or not math.isfinite(float(actual_usd))
+            or float(actual_usd) < 0
+        ):
             raise ValueError("actual_usd must be finite and >= 0")
         with self._tx() as conn:
             now = _utc_now()
@@ -1574,6 +1822,39 @@ class SpineStore:
             if row["status"] not in ("reserved", "running"):
                 raise ConflictError(f"attempt {attempt_id} cannot commit from status={row['status']}")
 
+            if (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='learn_experience_uses'"
+                ).fetchone()
+                is not None
+            ):
+                for urow in conn.execute(
+                    """SELECT deployed_mode, observably_used, outcome
+                       FROM learn_experience_uses
+                       WHERE dispatch = ? AND role = 'worker'
+                         AND phase IN ('matched', 'loaded', 'uncertain')""",
+                    (attempt_id,),
+                ).fetchall():
+                    u_obs = int(urow["observably_used"] or 0)
+                    u_out = str(urow["outcome"] or "")
+                    if u_obs == -2 or u_out in ("counterexample", "duplicate_effect", "cost_overrun"):
+                        cap_rej = (
+                            "tool_failed:orphan_receipt_binding"
+                            if u_out == "counterexample"
+                            else (
+                                "budget_cap_exceeded"
+                                if u_out == "cost_overrun"
+                                else "tool_failed:duplicate_durable_effect"
+                            )
+                        )
+                        raise CapabilityCommitRejectedError(cap_rej)
+                    if u_obs == -3:
+                        raise CapabilityCommitRejectedError("tool_unavailable:os_sandbox_unavailable")
+                    if u_obs == -1:
+                        raise CapabilityCommitRejectedError("tool_failed:cli_capability_check_failed")
+                    if str(urow["deployed_mode"] or "") == "skill_tool" and u_obs <= 0:
+                        raise CapabilityCommitRejectedError("tool_incomplete:cli_capability_not_invoked")
+
             if row["external_kind"] in ("handoff", "t3") and not conn.execute(
                 """SELECT 1 FROM goals WHERE goal_id=? AND phase='active' AND revision=?
                    AND wait_kind IS NULL AND NOT EXISTS (SELECT 1 FROM human_approvals
@@ -1588,9 +1869,30 @@ class SpineStore:
                     input_tokens = int(row["input_tokens"])
                 if int(row["output_tokens"] or 0) > 0:
                     output_tokens = int(row["output_tokens"])
-            usage = row["usage_source"] or (
-                "reserved" if row["external_kind"] or (allow_expired_recovery and row["actual_usd"] is None)
-                else "reported"
+            row_us_incomplete = _is_explicit_invalid_or_reserved_usage(
+                row["usage_source"],
+                actual_usd=0.0 if row["actual_usd"] is None else row["actual_usd"],
+            ) or (
+                row["actual_usd"] is not None
+                and (not isinstance(row["usage_source"], str) or row["usage_source"].strip().lower() in ("", "reserved"))
+            )
+            caller_us_incomplete = _is_explicit_invalid_or_reserved_usage(
+                usage_source, actual_usd=actual_usd
+            )
+            caller_clean_us = usage_source.strip() if isinstance(usage_source, str) else ""
+            raw_row_us = "" if row_us_incomplete else str(row["usage_source"] or "").strip()
+            usage = (
+                "reserved"
+                if (
+                    caller_us_incomplete
+                    or (row_us_incomplete and not caller_clean_us)
+                    or bool(row["external_kind"])
+                    or (
+                        allow_expired_recovery
+                        and (row["actual_usd"] is None or row_us_incomplete)
+                    )
+                )
+                else (caller_clean_us or raw_row_us or "reported")
             )
             self._release_reservation_in_conn(conn, row, "settled on commit")
             if actual_usd > 0:
@@ -2258,6 +2560,7 @@ class SpineStore:
         budget_violation: bool | None = None,
         input_tokens: int = 0,
         output_tokens: int = 0,
+        usage_source: str | None = None,
     ) -> dict[str, Any]:
         """Mark an in-flight (reserved/running) attempt failed/timed_out, settle cost, update stagnation."""
         now = _utc_now()
@@ -2282,7 +2585,13 @@ class SpineStore:
                         or "exceeded max_budget_usd" in reason_l
                     )
                 late_delta_added = False
-                if actual_usd is not None and math.isfinite(actual_usd) and float(actual_usd) > 0:
+                if (
+                    actual_usd is not None
+                    and not isinstance(actual_usd, bool)
+                    and isinstance(actual_usd, (int, float))
+                    and math.isfinite(float(actual_usd))
+                    and float(actual_usd) > 0
+                ):
                     settled_row = conn.execute(
                         "SELECT COALESCE(SUM(amount_usd), 0.0) AS s FROM budget_ledger WHERE attempt_id = ? AND entry_type = 'settle'",
                         (attempt_id,),
@@ -2313,6 +2622,7 @@ class SpineStore:
                             """
                             UPDATE attempts
                             SET actual_usd = ?,
+                                usage_source = CASE WHEN ? = 'reserved' THEN 'reserved' ELSE usage_source END,
                                 input_tokens = CASE WHEN ? > 0 THEN ? ELSE input_tokens END,
                                 output_tokens = CASE WHEN ? > 0 THEN ? ELSE output_tokens END,
                                 updated_at = ?
@@ -2320,6 +2630,12 @@ class SpineStore:
                             """,
                             (
                                 float(actual_usd),
+                                "reserved"
+                                if (
+                                    actual_usd is None
+                                    or _is_explicit_invalid_or_reserved_usage(usage_source, actual_usd=actual_usd)
+                                )
+                                else "",
                                 int(input_tokens),
                                 int(input_tokens),
                                 int(output_tokens),
@@ -2328,16 +2644,24 @@ class SpineStore:
                                 attempt_id,
                             ),
                         )
-                if not late_delta_added and (int(input_tokens) > 0 or int(output_tokens) > 0):
+                if not late_delta_added and (
+                    int(input_tokens) > 0
+                    or int(output_tokens) > 0
+                    or _is_explicit_invalid_or_reserved_usage(usage_source, actual_usd=actual_usd)
+                ):
                     conn.execute(
                         """
                         UPDATE attempts
-                        SET input_tokens = CASE WHEN ? > 0 THEN ? ELSE input_tokens END,
+                        SET usage_source = CASE WHEN ? = 'reserved' THEN 'reserved' ELSE usage_source END,
+                            input_tokens = CASE WHEN ? > 0 THEN ? ELSE input_tokens END,
                             output_tokens = CASE WHEN ? > 0 THEN ? ELSE output_tokens END,
                             updated_at = ?
                         WHERE attempt_id = ?
                         """,
                         (
+                            "reserved"
+                            if _is_explicit_invalid_or_reserved_usage(usage_source, actual_usd=actual_usd)
+                            else "",
                             int(input_tokens),
                             int(input_tokens),
                             int(output_tokens),
@@ -2402,12 +2726,43 @@ class SpineStore:
 
             # If already dispatched (running) and cost is unknown (None) or defaulted to 0.0 while persisted actual_usd exists,
             # preserve persisted actual_usd; else conservatively retain reserved_usd.
-            eff_actual = actual_usd
+            caller_has_valid_actual = (
+                actual_usd is not None
+                and not isinstance(actual_usd, bool)
+                and isinstance(actual_usd, (int, float))
+                and math.isfinite(float(actual_usd))
+                and float(actual_usd) >= 0.0
+            )
+            arow_us_incomplete = (
+                not isinstance(arow["usage_source"], str)
+                or arow["usage_source"].strip().lower() in ("", "reserved")
+            )
+            arow_has_incomplete_observation = (
+                _is_explicit_invalid_or_reserved_usage(
+                    arow["usage_source"],
+                    actual_usd=0.0 if arow["actual_usd"] is None else arow["actual_usd"],
+                )
+                or (arow["actual_usd"] is not None and arow_us_incomplete)
+            )
+            caller_has_affirmative_us = (
+                isinstance(usage_source, str)
+                and usage_source.strip().lower() not in ("", "reserved")
+            )
+            persisted_has_measured_actual = arow["actual_usd"] is not None and not arow_us_incomplete
+            used_persisted_actual = False
+            eff_actual = (
+                float(actual_usd)
+                if caller_has_valid_actual
+                else (None if (actual_usd is None or isinstance(actual_usd, bool)) else actual_usd)
+            )
             if arow["actual_usd"] is not None:
                 if eff_actual is None:
                     eff_actual = float(arow["actual_usd"])
+                    used_persisted_actual = True
                 elif arow["status"] == "running" and float(eff_actual) == 0.0 and float(arow["actual_usd"]) > 0.0:
                     eff_actual = float(arow["actual_usd"])
+                    used_persisted_actual = True
+            reservation_derived = eff_actual is None
             settled_usd = (
                 float(arow["reserved_usd"] or 0.0)
                 if (eff_actual is None and arow["status"] == "running")
@@ -2416,9 +2771,18 @@ class SpineStore:
             if not math.isfinite(settled_usd) or settled_usd < 0:
                 raise ValueError("actual_usd must be finite and >= 0")
 
-            usage = arow["usage_source"] or (
-                "reserved" if eff_actual is None and arow["status"] == "running" else "reported"
-            )
+            if (
+                reservation_derived
+                or _is_explicit_invalid_or_reserved_usage(usage_source, actual_usd=eff_actual)
+                or (used_persisted_actual and not persisted_has_measured_actual)
+                or ((not caller_has_valid_actual) and arow_us_incomplete)
+                or (arow_has_incomplete_observation and not caller_has_affirmative_us)
+            ):
+                usage = "reserved"
+            else:
+                explicit_usage = usage_source.strip() if isinstance(usage_source, str) else ""
+                arow_clean_us = "" if arow_us_incomplete else str(arow["usage_source"] or "").strip()
+                usage = explicit_usage or arow_clean_us or "reported"
             self._release_reservation_in_conn(conn, arow, f"released on {status}")
             if settled_usd > 0:
                 conn.execute(
@@ -3009,6 +3373,7 @@ class SpineStore:
         evidence_review_record: tuple[str, dict[str, Any]] | None = None,
         oracle_receipt_record: tuple[str, dict[str, Any]] | None = None,
         verify_attempt: tuple[str, str] | None = None,
+        usage_source: str | None = None,
     ) -> bool:
         """Idempotently release auxiliary reservation and settle spend; fence verdict writes by live verify lease.
 
@@ -3018,26 +3383,78 @@ class SpineStore:
         """
         if not reservation_id:
             raise ValueError("reservation_id is required to settle auxiliary budget idempotently")
-        settled = (
-            float(actual_usd)
-            if (actual_usd is not None and math.isfinite(actual_usd) and actual_usd >= 0)
-            else float(reserved_usd)
+        has_valid_reserved = (
+            not isinstance(reserved_usd, bool)
+            and isinstance(reserved_usd, (int, float))
+            and math.isfinite(float(reserved_usd))
+            and float(reserved_usd) >= 0
         )
+        has_valid_amount = (
+            actual_usd is not None
+            and not isinstance(actual_usd, bool)
+            and isinstance(actual_usd, (int, float))
+            and math.isfinite(float(actual_usd))
+            and float(actual_usd) >= 0
+        )
+        is_incomplete_usage = _is_explicit_invalid_or_reserved_usage(usage_source, actual_usd=actual_usd)
+        actual_measured = has_valid_amount and not is_incomplete_usage
+        caller_reserved = float(reserved_usd) if has_valid_reserved else 0.0
+        tag_suffix = "measured" if actual_measured else "estimated"
+        base_note = str(note or "")
+        for sfx in (":measured", ":estimated"):
+            if base_note.endswith(sfx):
+                base_note = base_note[: -len(sfx)]
+                break
+        if base_note in ("measured", "estimated"):
+            base_note = ""
+        res_marker = f"res={reservation_id}"
         release_tag = f"release:{reservation_id}"
         with self._tx() as conn:
             now = _utc_now()
             res_row = conn.execute(
-                "SELECT amount_usd, utc_day FROM budget_ledger WHERE goal_id = ? AND attempt_id IS NULL AND entry_id = ? AND entry_type = 'reserve' LIMIT 1",
+                "SELECT amount_usd, utc_day, note FROM budget_ledger WHERE goal_id = ? AND attempt_id IS NULL AND entry_id = ? AND entry_type = 'reserve' LIMIT 1",
                 (goal_id, reservation_id),
             ).fetchone()
             if res_row is None:
                 return False
+            res_note_str = str(res_row["note"] or "")
+            res_base_note = (
+                res_note_str[: -len(":pre_dispatch")]
+                if res_note_str.endswith(":pre_dispatch")
+                else res_note_str
+            )
+            wants_verdict_write = evidence_review_record is not None or oracle_receipt_record is not None
+            verdict_aids = {
+                str(rec[0]) for rec in (evidence_review_record, oracle_receipt_record) if rec is not None
+            }
+            verdict_note_owned = (
+                True
+                if not wants_verdict_write
+                else (len(verdict_aids) == 1 and res_base_note == f"evidence_review:{next(iter(verdict_aids))}")
+            )
+            if res_base_note.startswith("evidence_review:"):
+                eff_base_note = res_base_note
+            elif "evidence_review:" in base_note:
+                eff_base_note = res_base_note
+            else:
+                eff_base_note = base_note
+            if eff_base_note == res_marker or eff_base_note.endswith(f":{res_marker}"):
+                settle_note = f"{eff_base_note}:{tag_suffix}"
+            elif eff_base_note:
+                settle_note = f"{eff_base_note}:{res_marker}:{tag_suffix}"
+            else:
+                settle_note = f"{res_marker}:{tag_suffix}"
             already = conn.execute(
                 "SELECT 1 FROM budget_ledger WHERE goal_id = ? AND attempt_id IS NULL AND entry_type = 'release' AND note = ? LIMIT 1",
                 (goal_id, release_tag),
             ).fetchone()
             auth_reserved = float(res_row["amount_usd"])
             auth_day = str(res_row["utc_day"])
+            settled = (
+                float(actual_usd)
+                if actual_measured
+                else max(float(actual_usd) if has_valid_amount else 0.0, auth_reserved, caller_reserved)
+            )
             if already is not None:
                 # ONLY record reconcile_delta if this reservation was TTL-reclaimed (not ordinarily settled)
                 reclaimed_row = conn.execute(
@@ -3047,18 +3464,17 @@ class SpineStore:
                 aux_delta_added = False
                 if (
                     reclaimed_row is not None
-                    and actual_usd is not None
-                    and math.isfinite(actual_usd)
-                    and float(actual_usd) > auth_reserved + 1e-9
+                    and settled > auth_reserved + 1e-9
                 ):
-                    delta_tag = f"reconcile_delta:{reservation_id}"
+                    delta_base = f"reconcile_delta:{reservation_id}"
                     prior_delta = conn.execute(
-                        "SELECT TOTAL(amount_usd) FROM budget_ledger WHERE goal_id = ? AND attempt_id IS NULL AND entry_type = 'settle' AND note = ?",
-                        (goal_id, delta_tag),
+                        "SELECT TOTAL(amount_usd) FROM budget_ledger WHERE goal_id = ? AND attempt_id IS NULL AND entry_type = 'settle' AND (note = ? OR note = ? OR note = ?)",
+                        (goal_id, delta_base, f"{delta_base}:measured", f"{delta_base}:estimated"),
                     ).fetchone()[0]
-                    outstanding = float(actual_usd) - auth_reserved - prior_delta
+                    outstanding = settled - auth_reserved - prior_delta
                     if outstanding > continuity.EPS:
                         aux_delta_added = True
+                        delta_tag = f"{delta_base}:estimated" if is_incomplete_usage else f"{delta_base}:measured"
                         conn.execute(
                             """
                             INSERT INTO budget_ledger (
@@ -3109,28 +3525,26 @@ class SpineStore:
                     now,
                 ),
             )
-            if settled > 0:
-                conn.execute(
-                    """
-                    INSERT INTO budget_ledger (
-                        entry_id, goal_id, attempt_id, utc_day, entry_type,
-                        amount_usd, provider, model, note, created_at
-                    ) VALUES (?, ?, NULL, ?, 'settle', ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        f"led-{uuid.uuid4().hex[:10]}",
-                        goal_id,
-                        _utc_day(now),
-                        settled,
-                        provider,
-                        model,
-                        note,
-                        now,
-                    ),
-                )
-            wants_verdict_write = evidence_review_record is not None or oracle_receipt_record is not None
+            conn.execute(
+                """
+                INSERT INTO budget_ledger (
+                    entry_id, goal_id, attempt_id, utc_day, entry_type,
+                    amount_usd, provider, model, note, created_at
+                ) VALUES (?, ?, NULL, ?, 'settle', ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"led-{uuid.uuid4().hex[:10]}",
+                    goal_id,
+                    _utc_day(now),
+                    settled,
+                    provider,
+                    model,
+                    settle_note,
+                    now,
+                ),
+            )
             lease_authorized = not wants_verdict_write
-            if wants_verdict_write and verify_attempt is not None:
+            if wants_verdict_write and verify_attempt is not None and verdict_note_owned:
                 v_aid, v_tok = verify_attempt
                 target_ids_match = (
                     bool(v_tok)
@@ -3234,7 +3648,7 @@ class SpineStore:
                     ),
                 )
                 was_undispatched = str(r["note"] or "").endswith(":pre_dispatch")
-                if not was_undispatched and amt > 0:
+                if not was_undispatched:
                     conn.execute(
                         """
                         INSERT INTO budget_ledger (
