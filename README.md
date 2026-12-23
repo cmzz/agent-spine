@@ -1,3 +1,7 @@
+> **This repository is archived.** Agent Spine has been renamed to **Kapi** and continues at **https://github.com/cmzz/kapi** (Kapi 1.0 = Agent Spine 5.0).
+>
+> **本仓库已归档。** Agent Spine 已更名为 **Kapi**，后续开发在 **https://github.com/cmzz/kapi**（Kapi 1.0 即 Agent Spine 5.0）。
+
 <div align="center">
 
 # Agent Spine
